@@ -10,6 +10,7 @@ pub mod collection;
 pub mod diff;
 mod error;
 pub mod hash;
+pub mod install;
 pub mod materialize;
 pub mod rewrite;
 pub mod safety;
