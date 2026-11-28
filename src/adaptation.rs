@@ -358,6 +358,18 @@ impl SkillTree {
         )
     }
 
+    /// Digest of the files and of whether each is executable, equal to
+    /// [`hash::installed_tree_digest`] of the tree once written to a
+    /// directory.
+    #[must_use]
+    pub fn installed_digest(&self) -> Digest {
+        hash::installed_files_digest(
+            self.files
+                .iter()
+                .map(|(path, file)| (path.as_str(), file.contents.as_slice(), file.executable)),
+        )
+    }
+
     /// Replaces the directory `dir` with this tree, or creates it: writes
     /// the tree into a staging directory next to `dir`, named with
     /// `staging_prefix`, then swaps it into place, so a failure never leaves
@@ -556,6 +568,24 @@ mod tests {
         let mut changed = tree.clone();
         changed.set_skill_md("---\nname: other\n---\n".to_owned());
         assert_ne!(changed.digest(), tree.digest());
+    }
+
+    #[test]
+    fn installed_digest_matches_the_written_directory_and_its_modes() {
+        let dir = upstream();
+        let tree = SkillTree::read(dir.path()).unwrap();
+        assert_eq!(
+            tree.installed_digest(),
+            hash::installed_tree_digest(dir.path()).unwrap()
+        );
+        // A change of mode alone changes the installed digest only.
+        let script = RelativePath::exact("scripts/run.sh").unwrap();
+        let mut chmodded = tree.clone();
+        let mut file = chmodded.remove(&script).unwrap();
+        file.executable = false;
+        chmodded.insert(script, file);
+        assert_eq!(chmodded.digest(), tree.digest());
+        assert_ne!(chmodded.installed_digest(), tree.installed_digest());
     }
 
     #[test]

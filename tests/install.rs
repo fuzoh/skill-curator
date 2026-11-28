@@ -5,7 +5,7 @@
 
 use std::error::Error;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -636,6 +636,54 @@ fn manual_edits_in_an_installed_skill_block_overwrite_until_forced() -> TestResu
     assert!(fs::read_to_string(&installed)?.contains("Ask a single question"));
     let assert = fixture.install(&[]).success();
     assert!(stdout(&assert).starts_with("0 added, 0 updated, 0 removed, 6 unchanged"));
+    Ok(())
+}
+
+fn is_executable(path: &Path) -> Result<bool, Box<dyn Error>> {
+    Ok(fs::metadata(path)?.permissions().mode() & 0o111 != 0)
+}
+
+fn set_mode(path: &Path, mode: u32) -> TestResult {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[test]
+fn a_change_of_execute_bit_alone_is_installed_and_detected_as_an_edit() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_skill("grill-me", "scripts/run.sh", "echo hi\n")?;
+    let script = fixture.collection().join("skills/grill-me/scripts/run.sh");
+    set_mode(&script, 0o644)?;
+    fixture.accept()?;
+    fixture.install(&[]).success();
+    let installed = fixture.claude_skills().join("grill-me/scripts/run.sh");
+    assert!(!is_executable(&installed)?);
+
+    // Made executable in the Collection: the lock hash ignores modes, so the
+    // Skill stays accepted, and install propagates the new mode.
+    set_mode(&script, 0o755)?;
+    fixture.accept()?;
+    let assert = fixture.install(&[]).success();
+    let out = stdout(&assert);
+    assert!(out.contains("claude: updated Skill `grill-me`"), "{out}");
+    assert!(out.contains("pi: updated Skill `grill-me`"), "{out}");
+    assert!(is_executable(&installed)?);
+    assert!(
+        stdout(&fixture.install(&[]).success())
+            .starts_with("0 added, 0 updated, 0 removed, 6 unchanged")
+    );
+
+    // A `chmod` in a Destination is a manual edit.
+    set_mode(&installed, 0o644)?;
+    let assert = fixture.install(&[]).code(FAILURE);
+    let out = stdout(&assert);
+    assert!(
+        out.contains("claude: Skill `grill-me` at ") && out.contains("has manual edits"),
+        "{out}"
+    );
+    assert!(!is_executable(&installed)?);
+    fixture.install(&["--force"]).success();
+    assert!(is_executable(&installed)?);
     Ok(())
 }
 

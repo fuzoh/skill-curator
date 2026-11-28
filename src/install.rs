@@ -9,8 +9,9 @@
 //! instruction file assembled from its Fragments ([`fragments`]).
 //!
 //! The ownership [`state`] records every Skill directory and instruction file
-//! `install` wrote, with the hash of what it wrote. Every location is compared
-//! with that record first:
+//! `install` wrote, with the hash of what it wrote (for a Skill, its files and
+//! whether each is executable). Every location is compared with that record
+//! first:
 //!
 //! - a location the state does not record is **unmanaged** (written by hand or
 //!   by another tool such as `npx skills`): it is never modified or deleted,
@@ -494,12 +495,13 @@ impl Found {
     }
 }
 
-/// The Skill directory at `path`, hashed without following links.
+/// The Skill directory at `path`, hashed with the execute bits of its files
+/// and without following links.
 fn find_skill(path: &Path) -> Found {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Found::Missing,
         Err(err) => Found::Unreadable(format!("cannot read it: {err}")),
-        Ok(_) => match hash::tree_digest(path) {
+        Ok(_) => match hash::installed_tree_digest(path) {
             Ok(digest) => Found::Present(digest),
             Err(err) => Found::Unreadable(err.to_string()),
         },
@@ -696,7 +698,7 @@ impl Planner<'_> {
                             skill: name.clone(),
                             message,
                         }));
-                    let digest = adapted.tree.digest();
+                    let digest = adapted.tree.installed_digest();
                     plan_write(
                         self.state.skill(dir, name),
                         find_skill(&location.path()),

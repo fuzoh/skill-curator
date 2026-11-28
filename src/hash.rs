@@ -8,14 +8,19 @@
 //!   plus the bytes of the written intent, if any.
 //! - [`file_digest`] hashes one installed file, such as a global instruction
 //!   file, recorded in the install state.
+//! - [`installed_tree_digest`] hashes a Skill directory installed in a
+//!   Destination, recorded in the install state: like [`tree_digest`], plus
+//!   whether each file is executable, so that a change of mode alone reaches
+//!   Destinations and a `chmod` in a Destination counts as a manual edit.
 //!
-//! Both encodings are length-prefixed and domain-separated, so no two
+//! The encodings are length-prefixed and domain-separated, so no two
 //! different inputs share an encoding, and neither depends on how the TOML
 //! library formats or orders text.
 
 use std::fmt;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +39,8 @@ const INPUTS_DOMAIN: &[u8] = b"skill-curator/inputs/v1\0";
 const INTENT_DOMAIN: &[u8] = b"skill-curator/intent/v1\0";
 /// Domain separator for installed file digests.
 const FILE_DOMAIN: &[u8] = b"skill-curator/file/v1\0";
+/// Domain separator for installed Skill directory digests.
+const INSTALLED_TREE_DOMAIN: &[u8] = b"skill-curator/installed-tree/v1\0";
 
 /// A SHA-256 digest written as `sha256:<64 lowercase hex digits>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -210,6 +217,98 @@ fn update_len(hasher: &mut Sha256, len: usize) {
 /// symbolic link or not a directory, or the tree contains a symbolic link, a
 /// special file, or a name that is not valid UTF-8.
 pub fn tree_digest(root: &Path) -> Result<Digest, HashError> {
+    let files = read_tree(root)?;
+    let mut hasher = TreeHasher::new(TREE_DOMAIN, files.len());
+    for file in &files {
+        hasher.file(&file.relative, &file.contents);
+    }
+    Ok(hasher.finish())
+}
+
+/// Hashes files held in memory exactly as [`tree_digest`] hashes the same
+/// files written below a directory, so an in-memory Skill can be compared
+/// with a directory on disk without writing it.
+///
+/// `files` yields each file's path relative to the tree root (with `/`
+/// separators) and its contents, sorted by path.
+#[must_use]
+pub fn files_digest<'a>(files: impl ExactSizeIterator<Item = (&'a str, &'a [u8])>) -> Digest {
+    let mut hasher = TreeHasher::new(TREE_DOMAIN, files.len());
+    for (relative, contents) in files {
+        hasher.file(relative, contents);
+    }
+    hasher.finish()
+}
+
+/// Hashes the Skill directory rooted at `root` as installed in a
+/// Destination: like [`tree_digest`], plus whether each file is executable
+/// (any execute bit set), under its own domain separator.
+///
+/// # Errors
+///
+/// Returns a [`HashError`] in the same cases as [`tree_digest`].
+pub fn installed_tree_digest(root: &Path) -> Result<Digest, HashError> {
+    let files = read_tree(root)?;
+    let mut hasher = TreeHasher::new(INSTALLED_TREE_DOMAIN, files.len());
+    for file in &files {
+        hasher.installed_file(&file.relative, &file.contents, file.executable);
+    }
+    Ok(hasher.finish())
+}
+
+/// Hashes files held in memory exactly as [`installed_tree_digest`] hashes
+/// the same files, with the same modes, written below a directory.
+///
+/// `files` yields each file's path relative to the tree root (with `/`
+/// separators), its contents, and whether it is executable, sorted by path.
+#[must_use]
+pub fn installed_files_digest<'a>(
+    files: impl ExactSizeIterator<Item = (&'a str, &'a [u8], bool)>,
+) -> Digest {
+    let mut hasher = TreeHasher::new(INSTALLED_TREE_DOMAIN, files.len());
+    for (relative, contents, executable) in files {
+        hasher.installed_file(relative, contents, executable);
+    }
+    hasher.finish()
+}
+
+/// The encoding shared by the tree digests.
+struct TreeHasher(Sha256);
+
+impl TreeHasher {
+    fn new(domain: &[u8], file_count: usize) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(domain);
+        update_len(&mut hasher, file_count);
+        Self(hasher)
+    }
+
+    fn file(&mut self, relative: &str, contents: &[u8]) {
+        update_bytes(&mut self.0, relative.as_bytes());
+        update_bytes(&mut self.0, contents);
+    }
+
+    fn installed_file(&mut self, relative: &str, contents: &[u8], executable: bool) {
+        update_bytes(&mut self.0, relative.as_bytes());
+        self.0.update([u8::from(executable)]);
+        update_bytes(&mut self.0, contents);
+    }
+
+    fn finish(self) -> Digest {
+        Digest::from_hasher(self.0)
+    }
+}
+
+/// A regular file of a tree read from disk.
+struct TreeFile {
+    relative: String,
+    contents: Vec<u8>,
+    executable: bool,
+}
+
+/// Every regular file below `root`, sorted by relative path, refusing a
+/// symbolic link or non-directory root, symbolic links, and special files.
+fn read_tree(root: &Path) -> Result<Vec<TreeFile>, HashError> {
     let root_type = fs::symlink_metadata(root)
         .map_err(io_error(root))?
         .file_type();
@@ -225,57 +324,25 @@ pub fn tree_digest(root: &Path) -> Result<Digest, HashError> {
     let mut files = Vec::new();
     collect_files(root, "", &mut files)?;
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-    let mut hasher = TreeHasher::new(files.len());
-    for (relative, path) in &files {
-        let contents = fs::read(path).map_err(io_error(path))?;
-        hasher.file(relative, &contents);
-    }
-    Ok(hasher.finish())
+    files
+        .into_iter()
+        .map(|(relative, path, executable)| {
+            let contents = fs::read(&path).map_err(io_error(&path))?;
+            Ok(TreeFile {
+                relative,
+                contents,
+                executable,
+            })
+        })
+        .collect()
 }
 
-/// Hashes files held in memory exactly as [`tree_digest`] hashes the same
-/// files written below a directory, so an in-memory Skill can be compared
-/// with a directory on disk without writing it.
-///
-/// `files` yields each file's path relative to the tree root (with `/`
-/// separators) and its contents, sorted by path.
-#[must_use]
-pub fn files_digest<'a>(files: impl ExactSizeIterator<Item = (&'a str, &'a [u8])>) -> Digest {
-    let mut hasher = TreeHasher::new(files.len());
-    for (relative, contents) in files {
-        hasher.file(relative, contents);
-    }
-    hasher.finish()
-}
-
-/// The encoding shared by [`tree_digest`] and [`files_digest`].
-struct TreeHasher(Sha256);
-
-impl TreeHasher {
-    fn new(file_count: usize) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(TREE_DOMAIN);
-        update_len(&mut hasher, file_count);
-        Self(hasher)
-    }
-
-    fn file(&mut self, relative: &str, contents: &[u8]) {
-        update_bytes(&mut self.0, relative.as_bytes());
-        update_bytes(&mut self.0, contents);
-    }
-
-    fn finish(self) -> Digest {
-        Digest::from_hasher(self.0)
-    }
-}
-
-/// Collects `(relative path, absolute path)` pairs for every regular file
-/// below `dir`, refusing symbolic links and special files.
+/// Collects `(relative path, absolute path, executable)` for every regular
+/// file below `dir`, refusing symbolic links and special files.
 fn collect_files(
     dir: &Path,
     prefix: &str,
-    files: &mut Vec<(String, PathBuf)>,
+    files: &mut Vec<(String, PathBuf, bool)>,
 ) -> Result<(), HashError> {
     let entries = fs::read_dir(dir).map_err(io_error(dir))?;
     for entry in entries {
@@ -292,7 +359,13 @@ fn collect_files(
         } else if file_type.is_dir() {
             collect_files(&path, &format!("{relative}/"), files)?;
         } else if file_type.is_file() {
-            files.push((relative, path));
+            // `DirEntry::metadata` does not follow symbolic links.
+            let mode = entry
+                .metadata()
+                .map_err(io_error(&path))?
+                .permissions()
+                .mode();
+            files.push((relative, path, mode & 0o111 != 0));
         } else {
             return Err(HashError::SpecialFile { path });
         }
@@ -644,6 +717,66 @@ mod tests {
             files_digest(sorted[1..].iter().copied()),
             files_digest(sorted.iter().copied())
         );
+    }
+
+    fn set_executable(path: &Path, executable: bool) {
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn only_the_installed_tree_digest_depends_on_execute_bits() {
+        let dir = tree(SKILL);
+        let script = dir.path().join("scripts/run.sh");
+        let (plain, installed) = (
+            tree_digest(dir.path()).unwrap(),
+            installed_tree_digest(dir.path()).unwrap(),
+        );
+        assert_ne!(plain, installed);
+        set_executable(&script, true);
+        assert_eq!(tree_digest(dir.path()).unwrap(), plain);
+        let executable = installed_tree_digest(dir.path()).unwrap();
+        assert_ne!(executable, installed);
+        // Any execute bit counts, as for a Skill read from disk.
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(installed_tree_digest(dir.path()).unwrap(), executable);
+        set_executable(&script, false);
+        assert_eq!(installed_tree_digest(dir.path()).unwrap(), installed);
+    }
+
+    #[test]
+    fn installed_files_digest_matches_the_installed_tree_digest() {
+        let dir = tree(SKILL);
+        set_executable(&dir.path().join("scripts/run.sh"), true);
+        let mut sorted = SKILL
+            .iter()
+            .map(|&(relative, contents)| (relative, contents, relative == "scripts/run.sh"))
+            .collect::<Vec<_>>();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        assert_eq!(
+            installed_files_digest(sorted.iter().copied()),
+            installed_tree_digest(dir.path()).unwrap()
+        );
+        sorted[0].2 = true;
+        assert_ne!(
+            installed_files_digest(sorted.iter().copied()),
+            installed_tree_digest(dir.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn installed_tree_digest_refuses_what_tree_digest_refuses() {
+        let dir = tree(SKILL);
+        symlink("/etc/passwd", dir.path().join("link")).unwrap();
+        assert!(matches!(
+            installed_tree_digest(dir.path()),
+            Err(HashError::Symlink { .. })
+        ));
+        let file = dir.path().join("SKILL.md");
+        assert!(matches!(
+            installed_tree_digest(&file),
+            Err(HashError::NotADirectory { .. })
+        ));
     }
 
     #[test]

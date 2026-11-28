@@ -69,7 +69,8 @@ impl Default for InstallState {
 pub struct ManagedSkills {
     /// Destination that last installed here, for messages.
     pub destination: Name,
-    /// Hash of each installed Skill directory, by Skill name.
+    /// Hash of each installed Skill directory, with the execute bits of its
+    /// files ([`crate::hash::installed_tree_digest`]), by Skill name.
     #[serde(default)]
     pub skills: BTreeMap<Name, Digest>,
 }
