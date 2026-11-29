@@ -138,7 +138,16 @@ impl Revision {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The first 12 hexadecimal digits, as shown in summaries.
+    #[must_use]
+    pub fn short(&self) -> &str {
+        self.0.get(..SHORT_REVISION).unwrap_or(&self.0)
+    }
 }
+
+/// Hexadecimal digits of a Revision shown by [`Revision::short`].
+const SHORT_REVISION: usize = 12;
 
 impl TryFrom<String> for Revision {
     type Error = InvalidRevision;
@@ -492,5 +501,10 @@ output_hash = "{a}"
         ] {
             assert!(Revision::new(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn short_revisions_keep_the_first_twelve_digits() {
+        assert_eq!(Revision::new(SHA1).unwrap().short(), "0123456789ab");
     }
 }

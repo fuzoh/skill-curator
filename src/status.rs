@@ -27,12 +27,9 @@ use crate::collection::{Collection, CollectionError, Entry, LOCK_FILE, SKILLS_DI
 use crate::diff::escape_controls;
 use crate::hash::{Digest, HashError};
 use crate::install::{self, Item, Outcome};
-use crate::materialize::{identity_change, resettable};
+use crate::materialize::{identity_change, reset_rebuilds};
 use crate::safety::{HomeDir, Name, RelativePath};
 use crate::source::{CachedChange, CachedState, SourceCache};
-
-/// Hexadecimal digits of a Revision shown in the overview.
-const SHORT_REVISION: usize = 12;
 
 /// Where `status` reads the machine-local files from.
 #[derive(Debug, Clone, Copy)]
@@ -303,7 +300,7 @@ impl Pinned {
             }
             Ok(CachedState::UpToDate) => "no newer Revision fetched".to_owned(),
             Ok(CachedState::Fetched { candidate, change }) => {
-                let candidate = short(candidate);
+                let candidate = candidate.short();
                 match change {
                     CachedChange::Unchanged => {
                         format!("fetched Revision {candidate} leaves it unchanged")
@@ -329,7 +326,7 @@ impl Pinned {
             self.skill,
             self.upstream_path,
             self.source,
-            short(&self.revision)
+            self.revision.short()
         )
     }
 }
@@ -534,13 +531,6 @@ fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
     if count == 1 { one } else { many }
 }
 
-fn short(revision: &Revision) -> &str {
-    revision
-        .as_str()
-        .get(..SHORT_REVISION)
-        .unwrap_or(revision.as_str())
-}
-
 /// Builds the overview of `collection`. Nothing is written, and no Source
 /// is contacted; whatever cannot be read is reported in the overview.
 #[must_use]
@@ -588,15 +578,6 @@ fn skill_drift(collection: &Collection, name: &Name, skill: &Skill) -> Vec<Skill
         drifts.extend(input_drift(collection, name, skill, locked));
     }
     drifts
-}
-
-/// Whether `materialize --reset` rebuilds `skill` from its pinned Revision:
-/// a Copy or Adapt Skill whose declared upstream Skill is still the pinned
-/// one. `--reset` refuses another upstream Skill, which only `update`
-/// accepts, and `update` refuses to overwrite manual edits: naming
-/// `--reset` there would send the user around in a loop.
-fn reset_rebuilds(skill: &Skill, locked: &LockedSkill) -> bool {
-    resettable(skill) && identity_change(skill, &locked.provenance).is_none()
 }
 
 /// The digest of `skills/<name>/`, or the drift to report when it cannot

@@ -12,15 +12,12 @@ use crate::collection::manifest::{CompositionSkill, FileRules, FrontmatterRules,
 use crate::collection::{Collection, CollectionError, Entry as DirEntry, LOCK_FILE, SKILLS_DIR};
 use crate::diff::{TreeDiff, escape_controls};
 use crate::hash::Digest;
-use crate::materialize::{identity_change, resettable};
+use crate::materialize::reset_rebuilds;
 use crate::rewrite::{InputRevisions, Inputs, Job};
 use crate::safety::{Name, RelativePath};
 use crate::source::{SourceCache, SourceError};
 
 use super::{Selection, UpdateError};
-
-/// Hexadecimal digits of a Revision shown in the summary table.
-const SHORT_REVISION: usize = 12;
 
 /// How a Skill relates to the candidate Revisions of its Sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,7 +430,7 @@ impl Planner<'_> {
         if let Some(locked) = locked {
             if self.unchanged(name, &declared, &revisions, locked)? {
                 let detail = match revisions.as_slice() {
-                    [revision] => format!("at {}", short(revision)),
+                    [revision] => format!("at {}", revision.short()),
                     _ => "every input at its pinned Revision".to_owned(),
                 };
                 return Ok(Classified::new(Status::Unchanged, detail, None));
@@ -479,7 +476,7 @@ impl Planner<'_> {
                             "`{}` of Source `{}` is not a Skill at {}",
                             input.upstream_path,
                             input.source,
-                            short(revision)
+                            revision.short()
                         ),
                         None,
                     ));
@@ -647,7 +644,7 @@ impl Planner<'_> {
             .map(|provenance| provenance.revision.clone());
         let Some(locked) = locked else {
             let detail = new_revision.as_ref().map_or_else(String::new, |revision| {
-                format!("new at {}", short(revision))
+                format!("new at {}", revision.short())
             });
             if agent {
                 let job = self.job(
@@ -913,12 +910,10 @@ fn filtered(upstream: &SkillTree, rules: Option<&FileRules>) -> Result<SkillTree
     Ok(upstream.filtered(&FileFilter::new(&rules)?)?)
 }
 
-/// How to resolve manual edits that block `update`. `materialize --reset`
-/// rebuilds only a Copy or Adapt Skill whose declared upstream Skill is
-/// still the pinned one: it refuses another upstream Skill and names
-/// `update`, which this note answers.
+/// How to resolve manual edits that block `update`, naming `materialize
+/// --reset` only when it rebuilds the Skill ([`reset_rebuilds`]).
 fn drift_hint(name: &Name, skill: &Skill, locked: &LockedSkill, reason: &str) -> String {
-    let discard = if resettable(skill) && identity_change(skill, &locked.provenance).is_none() {
+    let discard = if reset_rebuilds(skill, locked) {
         format!("`skill-curator materialize --reset {name}` to discard them")
     } else {
         format!("restore {SKILLS_DIR}/{name}/ from the Collection's Git history to discard them")
@@ -928,19 +923,13 @@ fn drift_hint(name: &Name, skill: &Skill, locked: &LockedSkill, reason: &str) ->
     )
 }
 
-/// The first hexadecimal digits of `revision`.
-fn short(revision: &Revision) -> &str {
-    let text = revision.as_str();
-    text.get(..SHORT_REVISION).unwrap_or(text)
-}
-
 /// `old -> new`, or `at new` when they are the same Revision.
 fn describe_revisions(old: Option<&Revision>, new: Option<&Revision>) -> String {
     match (old, new) {
-        (Some(old), Some(new)) if old == new => format!("at {}", short(new)),
-        (Some(old), Some(new)) => format!("{} -> {}", short(old), short(new)),
-        (None, Some(new)) => format!("-> {}", short(new)),
-        (Some(old), None) => format!("{} ->", short(old)),
+        (Some(old), Some(new)) if old == new => format!("at {}", new.short()),
+        (Some(old), Some(new)) => format!("{} -> {}", old.short(), new.short()),
+        (None, Some(new)) => format!("-> {}", new.short()),
+        (Some(old), None) => format!("{} ->", old.short()),
         (None, None) => String::new(),
     }
 }

@@ -918,8 +918,17 @@ fn replay_frontmatter(
 
 /// Whether `--reset` can rebuild `skill`: only Copy and Adapt Skills have a
 /// deterministic adaptation.
-pub(crate) fn resettable(skill: &Skill) -> bool {
+fn resettable(skill: &Skill) -> bool {
     matches!(skill, Skill::Copy(_) | Skill::Adapt(_))
+}
+
+/// Whether `--reset` rebuilds `skill` from its pinned Revision: a Copy or
+/// Adapt Skill whose declared upstream Skill is still the pinned one.
+/// `--reset` refuses another upstream Skill, which only `update` accepts,
+/// and `update` refuses to overwrite manual edits: naming `--reset` there
+/// would send the user around in a loop.
+pub(crate) fn reset_rebuilds(skill: &Skill, locked: &LockedSkill) -> bool {
+    resettable(skill) && identity_change(skill, &locked.provenance).is_none()
 }
 
 fn rules_of(applied: &AppliedInputs) -> Rules<'_> {
