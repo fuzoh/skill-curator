@@ -640,7 +640,13 @@ Implemented in
   `update` alike. **Sources**: each pinned upstream Skill (each Composition input)
   against the candidate Revision of the Source cache: not fetched, no newer
   Revision, a fetched Revision that leaves it unchanged, changes it, or no
-  longer contains it. **Destinations**: the plan of `install --dry-run`:
+  longer contains it; or a fetched Revision that cannot be compared
+  because the pinned one is not in the cache (a cleared cache, or upstream
+  history rewritten). That last state names `check`, which fetches the
+  pinned Revision while the Source still holds it, and `update`, which
+  otherwise reviews the fetched Revision with a two-way comparison:
+  `status` is offline and cannot tell the two cases apart.
+  **Destinations**: the plan of `install --dry-run`:
   locations not installed, outdated, pending prune, edited by hand, or not
   managed by `skill-curator`.
 - Each finding names the command that resolves it. A finding is either a

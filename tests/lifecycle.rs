@@ -1249,6 +1249,84 @@ fn status_and_update_name_no_reset_once_the_declared_upstream_skill_changed() ->
 }
 
 #[test]
+fn status_names_update_when_the_pinned_revision_left_the_source_and_the_cache() -> TestResult {
+    let fixture = Fixture::installed()?;
+    let initial = fixture.git(&["rev-parse", "HEAD"])?;
+    // Upstream rewrites its history: the pinned Revision is gone from the
+    // Source, and from this machine once the cache is cleared.
+    fixture.append_upstream("skills/commit-message/SKILL.md", "\nMention the issue.\n")?;
+    fixture.git(&["add", "--all"])?;
+    fixture.git(&["commit", "--quiet", "--amend", "--message", "rewritten"])?;
+    let rewritten = fixture.git(&["rev-parse", "HEAD"])?;
+    fixture.git(&["reflog", "expire", "--expire=now", "--all"])?;
+    fixture.git(&["gc", "--quiet", "--prune=now"])?;
+    assert!(
+        fixture
+            .git(&["cat-file", "-e", &format!("{initial}^{{commit}}")])
+            .is_err()
+    );
+    fs::remove_dir_all(fixture.dir.path().join("cache"))?;
+
+    // `check` fetches the candidate, but the pinned Revision is beyond
+    // reach: it degrades to a two-way comparison and caches nothing more.
+    let pinned_not_cached = |out: &str| {
+        for skill in [
+            "code-review",
+            "commit-message",
+            "review-and-commit, input `commit`",
+            "review-and-commit, input `review`",
+        ] {
+            assert_line_with(
+                out,
+                &format!("  {skill}: "),
+                &[&format!(
+                    "at Revision {}: fetched Revision {}, but the pinned Revision is not in the cache to compare with; run `skill-curator check` to fetch it, or `skill-curator update` to review Revision {} without it if the Source no longer holds it",
+                    &initial[..12],
+                    &rewritten[..12],
+                    &rewritten[..12]
+                )],
+            );
+        }
+        assert!(
+            out.ends_with("4 changes to apply, 0 items needing attention\n"),
+            "{out}"
+        );
+    };
+    for _ in 0..2 {
+        let checked = fixture.run(&["check"]).success();
+        assert_line_with(
+            &stdout(&checked),
+            "code-review: warning: two-way comparison: the pinned Revision ",
+            &[&initial],
+        );
+        let (code, out) = fixture.status()?;
+        assert_eq!(code, Some(0), "{out}");
+        pinned_not_cached(&out);
+    }
+
+    // `update` reviews the fetched Revision without the pinned one: the
+    // Adaptation it leaves unchanged advances its pin. The mock agent
+    // cannot rewrite a Copy, so the update stops there.
+    fixture.update("y\nq\n").code(FAILURE);
+    assert_eq!(
+        fixture.pinned("code-review")?,
+        [("-".to_owned(), rewritten.clone())]
+    );
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert_line_with(
+        &out,
+        "  code-review: `examples/starter-source/skills/code-review` from Source `starter` at Revision ",
+        &[&rewritten[..12], "no newer Revision fetched"],
+    );
+    assert!(
+        out.ends_with("3 changes to apply, 0 items needing attention\n"),
+        "{out}"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_starter_collection_validates_and_redistributes_no_third_party_skill() -> TestResult {
     // Loaded in place, read-only: the Manifest and every file it names are
     // valid.

@@ -314,8 +314,11 @@ impl Pinned {
                     CachedChange::Missing => format!(
                         "missing at fetched Revision {candidate}; run `skill-curator check` to list nearby Skill directories"
                     ),
+                    // `check` fetches the pinned Revision only while the
+                    // Source still holds it; `update` compares two-way
+                    // without it.
                     CachedChange::PinnedNotCached => format!(
-                        "fetched Revision {candidate}, but the pinned Revision is not in the cache to compare with; run `skill-curator check`"
+                        "fetched Revision {candidate}, but the pinned Revision is not in the cache to compare with; run `skill-curator check` to fetch it, or `skill-curator update` to review Revision {candidate} without it if the Source no longer holds it"
                     ),
                 }
             }
@@ -963,7 +966,9 @@ mod tests {
             (
                 fetched(CachedChange::PinnedNotCached),
                 Level::Change,
-                "not in the cache",
+                // `check` cannot fetch a Revision the Source no longer
+                // holds; `update` compares without it.
+                "not in the cache to compare with; run `skill-curator check` to fetch it, or `skill-curator update` to review Revision bbbbbbbbbbbb without it",
             ),
             (fetched(CachedChange::Missing), Level::Attention, "missing"),
             (pinned(Err("boom".to_owned())), Level::Attention, "boom"),
