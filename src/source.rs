@@ -261,6 +261,38 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Sour
     }
 }
 
+/// What the Source cache knows about a pinned upstream Skill, without
+/// contacting the Source ([`SourceCache::cached_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CachedState {
+    /// The Source has not been fetched by `check` or `update` on this
+    /// machine.
+    NotFetched,
+    /// The candidate Revision the last fetch brought is the pinned one.
+    UpToDate,
+    /// The last fetch brought another candidate Revision.
+    Fetched {
+        /// The candidate Revision.
+        candidate: Revision,
+        /// How the upstream Skill differs between the two Revisions.
+        change: CachedChange,
+    },
+}
+
+/// How an upstream Skill directory differs between its pinned Revision and
+/// a fetched candidate Revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedChange {
+    /// The directory is identical at both Revisions.
+    Unchanged,
+    /// The directory differs.
+    Changed,
+    /// The directory is missing at the candidate Revision.
+    Missing,
+    /// The pinned Revision is not in the cache, so nothing is compared.
+    PinnedNotCached,
+}
+
 /// Local cache of Source repositories.
 #[derive(Debug, Clone)]
 pub struct SourceCache {
@@ -400,6 +432,110 @@ impl SourceCache {
         upstream_path: &RelativePath,
     ) -> Result<ExtractedSkill, SourceError> {
         self.extract_with(name, source, revision, upstream_path, false)
+    }
+
+    /// What the cache knows about the upstream Skill `upstream_path` of
+    /// Source `name`, pinned at `pinned`, compared with the candidate
+    /// Revision the last fetch brought. Read-only: the Source is never
+    /// contacted and nothing is written to the cache, not even a pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SourceError`] when the Source's URL or branch could be
+    /// misread by `git`, when `git` is missing, or when `git` prints
+    /// something unexpected.
+    pub fn cached_state(
+        &self,
+        name: &Name,
+        source: &Source,
+        pinned: &Revision,
+        upstream_path: &RelativePath,
+    ) -> Result<CachedState, SourceError> {
+        check_source(name, source)?;
+        let repository = self.repository(name, &source.url);
+        if !repository.is_dir() {
+            return Ok(CachedState::NotFetched);
+        }
+        let Some(candidate) = self.cached_candidate(&repository)? else {
+            return Ok(CachedState::NotFetched);
+        };
+        if candidate == *pinned {
+            return Ok(CachedState::UpToDate);
+        }
+        let change = if self.has_commit(&repository, pinned)? {
+            match (
+                self.tree_at(&repository, &candidate, upstream_path)?,
+                self.tree_at(&repository, pinned, upstream_path)?,
+            ) {
+                (None, _) => CachedChange::Missing,
+                (Some(new), Some(old)) if new == old => CachedChange::Unchanged,
+                (Some(_), _) => CachedChange::Changed,
+            }
+        } else {
+            CachedChange::PinnedNotCached
+        };
+        Ok(CachedState::Fetched { candidate, change })
+    }
+
+    /// The candidate Revision recorded by the last [`SourceCache::fetch`],
+    /// if any.
+    fn cached_candidate(&self, repository: &Path) -> Result<Option<Revision>, SourceError> {
+        let output = match self.git.run(
+            Some(repository),
+            &[
+                OsStr::new("rev-parse"),
+                OsStr::new("--verify"),
+                OsStr::new("--quiet"),
+                OsStr::new("--end-of-options"),
+                OsStr::new(&format!("{CANDIDATE_REF}^{{commit}}")),
+            ],
+        ) {
+            Ok(output) => output,
+            Err(SourceError::Git { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let text = String::from_utf8_lossy(&output);
+        Revision::new(text.trim())
+            .map(Some)
+            .map_err(|err| SourceError::UnexpectedOutput {
+                command: "git rev-parse".to_owned(),
+                detail: err.to_string(),
+            })
+    }
+
+    /// Object identifier of the directory `path` at `revision`; `None` when
+    /// it is missing or not a directory.
+    fn tree_at(
+        &self,
+        repository: &Path,
+        revision: &Revision,
+        path: &RelativePath,
+    ) -> Result<Option<String>, SourceError> {
+        let object = if path.is_root() {
+            format!("{revision}^{{tree}}")
+        } else {
+            format!("{revision}:{path}")
+        };
+        let output = match self.git.run(
+            Some(repository),
+            &[
+                OsStr::new("rev-parse"),
+                OsStr::new("--verify"),
+                OsStr::new("--quiet"),
+                OsStr::new("--end-of-options"),
+                OsStr::new(&object),
+            ],
+        ) {
+            Ok(output) => output,
+            Err(SourceError::Git { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let oid = String::from_utf8_lossy(&output).trim().to_owned();
+        let kind = self.git.run(
+            Some(repository),
+            &[OsStr::new("cat-file"), OsStr::new("-t"), OsStr::new(&oid)],
+        )?;
+        Ok((String::from_utf8_lossy(&kind).trim() == "tree").then_some(oid))
     }
 
     fn extract_with(
