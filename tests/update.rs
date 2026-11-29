@@ -1591,3 +1591,236 @@ fn an_invalid_edit_keeps_the_previous_proposal() -> TestResult {
     fixture.assert_no_leftovers()?;
     Ok(())
 }
+
+impl Fixture {
+    /// Replaces `from` with `to` in `manifest.toml`; `from` must occur once.
+    fn edit_manifest(&self, from: &str, to: &str) -> TestResult {
+        let manifest = self.collection().join("manifest.toml");
+        let declared = fs::read_to_string(&manifest)?;
+        assert_eq!(declared.matches(from).count(), 1, "{from}");
+        fs::write(&manifest, declared.replacen(from, to, 1))?;
+        Ok(())
+    }
+
+    /// Adds the upstream Skill `gamma` as a third input of `paired`, and
+    /// returns the new Revision.
+    fn add_gamma(&self) -> Result<String, Box<dyn Error>> {
+        self.write_upstream(
+            "skills/gamma/SKILL.md",
+            "---\nname: gamma\ndescription: Gamma.\n---\n# Gamma\n\nBe kind.\n",
+        )?;
+        let head = self.commit("add gamma")?;
+        self.edit_manifest(
+            "upstream_path = \"skills/beta\"\n",
+            "upstream_path = \"skills/beta\"\n\n[skills.paired.inputs.gamma]\nsource = \"upstream\"\nupstream_path = \"skills/gamma\"\n",
+        )?;
+        Ok(head)
+    }
+
+    /// The section of `ATTRIBUTION.md` for Skill `name`.
+    fn attribution(&self, name: &str) -> Result<String, Box<dyn Error>> {
+        let text = fs::read_to_string(self.collection().join("ATTRIBUTION.md"))?;
+        let heading = format!("\n## `{name}`\n");
+        let start = text
+            .find(&heading)
+            .ok_or_else(|| format!("no section for `{name}`:\n{text}"))?
+            + heading.len();
+        let section = &text[start..];
+        let end = section.find("\n## ").unwrap_or(section.len());
+        Ok(section[..end].to_owned())
+    }
+}
+
+#[test]
+fn a_changed_written_intent_needs_an_agent_without_an_upstream_change() -> TestResult {
+    let fixture = Fixture::new()?;
+    let runs = fixture.runs()?;
+    let pinned = (fixture.pinned("paired")?, fixture.pinned("voiced")?);
+    fs::write(
+        fixture.collection().join("intents/voiced.md"),
+        "Answer in the user's voice, in one paragraph.\n",
+    )?;
+    fs::write(
+        fixture.collection().join("intents/paired.md"),
+        "Combine alpha and beta, beta first.\n",
+    )?;
+    let plan = fixture.check(&Selection::default())?;
+    assert_eq!(
+        statuses(&plan),
+        [
+            ("alpha", Status::Unchanged),
+            ("paired", Status::NeedsAgent),
+            ("trimmed", Status::Unchanged),
+            ("voiced", Status::NeedsAgent),
+        ]
+    );
+    let detail = planned(&plan, "voiced")?.detail();
+    assert!(detail.ends_with("; the written intent changed"), "{detail}");
+    assert_eq!(
+        planned(&plan, "paired")?.detail(),
+        "the written intent changed"
+    );
+
+    let (report, printed) = fixture.update(skills(&["paired", "voiced"])?, "a\na\n")?;
+    assert_eq!(
+        outcomes(&report),
+        [("paired", "Accepted"), ("voiced", "Accepted")],
+        "{printed}"
+    );
+    assert_eq!(fixture.runs()?, runs + 2);
+    assert!(
+        fixture
+            .recorded(&format!("brief-{}", runs + 1))?
+            .contains("beta first")
+    );
+    assert!(
+        fixture
+            .recorded(&format!("brief-{}", runs + 2))?
+            .contains("in one paragraph")
+    );
+    // No upstream change: the pinned Revisions stay as they were.
+    assert_eq!(
+        (fixture.pinned("paired")?, fixture.pinned("voiced")?),
+        pinned
+    );
+    // The new intent is recorded as applied: nothing is left to do.
+    assert_eq!(
+        statuses(&fixture.check(&skills(&["paired", "voiced"])?)?),
+        [("paired", Status::Unchanged), ("voiced", Status::Unchanged)]
+    );
+    fixture.assert_no_leftovers()?;
+    Ok(())
+}
+
+#[test]
+fn changed_frontmatter_rules_of_a_composition_need_an_agent() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.edit_manifest(
+        "frontmatter = { set = { name = \"paired\" } }",
+        "frontmatter = { set = { name = \"paired\", description = \"Both.\" } }",
+    )?;
+    let plan = fixture.check(&skills(&["paired"])?)?;
+    assert_eq!(statuses(&plan), [("paired", Status::NeedsAgent)]);
+    assert_eq!(
+        planned(&plan, "paired")?.detail(),
+        "the frontmatter rules (D1) changed"
+    );
+    let (report, printed) = fixture.update(skills(&["paired"])?, "a\n")?;
+    assert_eq!(outcomes(&report), [("paired", "Accepted")], "{printed}");
+    assert!(
+        fixture
+            .read_skill("paired")?
+            .starts_with("---\nname: paired\ndescription: Both.\n---\n"),
+        "{}",
+        fixture.read_skill("paired")?
+    );
+    assert_eq!(
+        statuses(&fixture.check(&skills(&["paired"])?)?),
+        [("paired", Status::Unchanged)]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_input_added_to_a_composition_needs_an_agent_and_is_attributed() -> TestResult {
+    let fixture = Fixture::new()?;
+    let runs = fixture.runs()?;
+    let head = fixture.add_gamma()?;
+    let plan = fixture.check(&skills(&["paired"])?)?;
+    assert_eq!(statuses(&plan), [("paired", Status::NeedsAgent)]);
+    assert_eq!(planned(&plan, "paired")?.detail(), "`gamma` added");
+
+    let (report, printed) = fixture.update(skills(&["paired"])?, "a\n")?;
+    assert_eq!(outcomes(&report), [("paired", "Accepted")], "{printed}");
+    let brief = fixture.recorded(&format!("brief-{}", runs + 1))?;
+    assert!(brief.contains("inputs/gamma/"), "{brief}");
+    let paired = fixture.read_skill("paired")?;
+    assert!(
+        paired.contains("Ask one question")
+            && paired.contains("Be brief.")
+            && paired.contains("Be kind."),
+        "{paired}"
+    );
+    assert_eq!(
+        fixture.pinned("paired")?,
+        [
+            ("alpha".to_owned(), head.clone()),
+            ("beta".to_owned(), head.clone()),
+            ("gamma".to_owned(), head)
+        ]
+    );
+    let attribution = fixture.attribution("paired")?;
+    assert!(
+        attribution.contains("Composition of 3 upstream Skills."),
+        "{attribution}"
+    );
+    for input in ["alpha", "beta", "gamma"] {
+        assert!(
+            attribution.contains(&format!("- Input `{input}`: `skills/{input}`")),
+            "{attribution}"
+        );
+    }
+    assert_eq!(
+        statuses(&fixture.check(&skills(&["paired"])?)?),
+        [("paired", Status::Unchanged)]
+    );
+    fixture.assert_no_leftovers()?;
+    Ok(())
+}
+
+#[test]
+fn an_input_removed_from_a_composition_needs_an_agent_and_loses_its_attribution() -> TestResult {
+    let fixture = Fixture::new()?;
+    // A Composition keeps at least two inputs: `gamma` replaces `beta`.
+    let head = fixture.add_gamma()?;
+    let (report, printed) = fixture.update(skills(&["paired"])?, "a\n")?;
+    assert_eq!(outcomes(&report), [("paired", "Accepted")], "{printed}");
+    let runs = fixture.runs()?;
+    fixture.edit_manifest(
+        "\n[skills.paired.inputs.beta]\nsource = \"upstream\"\nupstream_path = \"skills/beta\"\n",
+        "",
+    )?;
+    let plan = fixture.check(&skills(&["paired"])?)?;
+    assert_eq!(statuses(&plan), [("paired", Status::NeedsAgent)]);
+    assert_eq!(planned(&plan, "paired")?.detail(), "`beta` removed");
+
+    let (report, printed) = fixture.update(skills(&["paired"])?, "a\n")?;
+    assert_eq!(outcomes(&report), [("paired", "Accepted")], "{printed}");
+    // The agent is shown what the removed input contributed.
+    let run = runs + 1;
+    assert_eq!(fixture.recorded(&format!("diffs-{run}"))?, "beta.diff\n");
+    let brief = fixture.recorded(&format!("brief-{run}"))?;
+    assert!(brief.contains("`beta`"), "{brief}");
+    let paired = fixture.read_skill("paired")?;
+    assert!(
+        paired.contains("Ask one question")
+            && paired.contains("Be kind.")
+            && !paired.contains("Be brief."),
+        "{paired}"
+    );
+    assert_eq!(
+        fixture.pinned("paired")?,
+        [
+            ("alpha".to_owned(), head.clone()),
+            ("gamma".to_owned(), head)
+        ]
+    );
+    let attribution = fixture.attribution("paired")?;
+    assert!(
+        attribution.contains("Composition of 2 upstream Skills."),
+        "{attribution}"
+    );
+    for input in ["alpha", "gamma"] {
+        assert!(
+            attribution.contains(&format!("- Input `{input}`: `skills/{input}`")),
+            "{attribution}"
+        );
+    }
+    assert!(!attribution.contains("beta"), "{attribution}");
+    assert_eq!(
+        statuses(&fixture.check(&skills(&["paired"])?)?),
+        [("paired", Status::Unchanged)]
+    );
+    fixture.assert_no_leftovers()?;
+    Ok(())
+}
