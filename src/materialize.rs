@@ -922,6 +922,15 @@ fn resettable(skill: &Skill) -> bool {
     matches!(skill, Skill::Copy(_) | Skill::Adapt(_))
 }
 
+/// Whether `--reset` rebuilds `skill` from its pinned Revision: a Copy or
+/// Adapt Skill whose declared upstream Skill is still the pinned one.
+/// `--reset` refuses another upstream Skill, which only `update` accepts,
+/// and `update` refuses to overwrite manual edits: naming `--reset` there
+/// would send the user around in a loop.
+pub(crate) fn reset_rebuilds(skill: &Skill, locked: &LockedSkill) -> bool {
+    resettable(skill) && identity_change(skill, &locked.provenance).is_none()
+}
+
 fn rules_of(applied: &AppliedInputs) -> Rules<'_> {
     Rules {
         files: applied.files.iter().collect(),
@@ -943,7 +952,7 @@ fn single_provenance<'a>(
 }
 
 /// How the declared upstream Skills differ from the pinned ones, if they do.
-fn identity_change(skill: &Skill, provenance: &[Provenance]) -> Option<String> {
+pub(crate) fn identity_change(skill: &Skill, provenance: &[Provenance]) -> Option<String> {
     let declared = match skill {
         Skill::Copy(copy) => vec![(None, &copy.source, &copy.upstream_path)],
         Skill::Adapt(adapt) => vec![(None, &adapt.source, &adapt.upstream_path)],

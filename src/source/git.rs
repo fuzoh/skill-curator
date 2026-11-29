@@ -10,9 +10,13 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use super::SourceError;
+
+/// Exit status of `git rev-parse --verify --quiet` when the object does not
+/// exist.
+const VERIFY_NOT_FOUND: i32 = 1;
 
 /// Configuration forced on every `git` invocation, overriding the user's
 /// own settings.
@@ -97,6 +101,45 @@ impl Git {
         git_dir: Option<&Path>,
         args: &[&OsStr],
     ) -> Result<Vec<u8>, SourceError> {
+        let output = self.output(git_dir, args)?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(failure(args, &output))
+        }
+    }
+
+    /// Runs `git rev-parse --verify --quiet <object>` inside the repository
+    /// `git_dir` and returns the object identifier, or `None` when `object`
+    /// names nothing in the repository. Any other failure, such as a
+    /// directory that is not a usable repository, is an error.
+    pub(crate) fn verify(
+        &self,
+        git_dir: &Path,
+        object: &str,
+    ) -> Result<Option<String>, SourceError> {
+        let args = [
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new("--end-of-options"),
+            OsStr::new(object),
+        ];
+        let output = self.output(Some(git_dir), &args)?;
+        if output.status.success() {
+            Ok(Some(
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            ))
+        } else if output.status.code() == Some(VERIFY_NOT_FOUND) && output.stderr.is_empty() {
+            // `--quiet` makes `rev-parse` exit with status 1 and no message
+            // when the object does not exist; fatal errors exit with 128.
+            Ok(None)
+        } else {
+            Err(failure(&args, &output))
+        }
+    }
+
+    fn output(&self, git_dir: Option<&Path>, args: &[&OsStr]) -> Result<Output, SourceError> {
         let mut command = Command::new(&self.program);
         for var in REPOSITORY_ENV {
             command.env_remove(var);
@@ -119,7 +162,7 @@ impl Git {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let output = command.output().map_err(|source| {
+        command.output().map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
                 SourceError::GitMissing {
                     program: self.program.clone(),
@@ -130,15 +173,15 @@ impl Git {
                     source,
                 }
             }
-        })?;
-        if output.status.success() {
-            Ok(output.stdout)
-        } else {
-            Err(SourceError::Git {
-                command: describe(args),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            })
-        }
+        })
+    }
+}
+
+/// The error of a `git` command that exited unsuccessfully.
+fn failure(args: &[&OsStr], output: &Output) -> SourceError {
+    SourceError::Git {
+        command: describe(args),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
     }
 }
 
@@ -179,5 +222,56 @@ mod tests {
         };
         assert_eq!(command, "git rev-parse");
         assert!(!stderr.is_empty());
+    }
+
+    #[test]
+    fn verify_tells_a_missing_object_from_an_unusable_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::system()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        let repository = dir.path().join("cache.git");
+        git.run(
+            None,
+            &[
+                OsStr::new("init"),
+                OsStr::new("--quiet"),
+                OsStr::new("--bare"),
+                repository.as_os_str(),
+            ],
+        )
+        .unwrap();
+        let empty_tree = git
+            .run(
+                Some(&repository),
+                &[
+                    OsStr::new("hash-object"),
+                    OsStr::new("-t"),
+                    OsStr::new("tree"),
+                    OsStr::new("-w"),
+                    OsStr::new("--stdin"),
+                ],
+            )
+            .unwrap();
+        let empty_tree = String::from_utf8(empty_tree).unwrap().trim().to_owned();
+        assert_eq!(
+            git.verify(&repository, &empty_tree).unwrap(),
+            Some(empty_tree)
+        );
+        assert_eq!(
+            git.verify(&repository, "refs/missing^{commit}").unwrap(),
+            None
+        );
+
+        // A directory that is not a repository is an error, not a missing
+        // object.
+        let broken = dir.path().join("broken.git");
+        std::fs::create_dir(&broken).unwrap();
+        let err = git.verify(&broken, "refs/missing^{commit}").unwrap_err();
+        let SourceError::Git { command, stderr } = err else {
+            panic!("unexpected error {err:?}");
+        };
+        assert_eq!(command, "git rev-parse");
+        assert!(stderr.contains("not a git repository"), "{stderr}");
     }
 }

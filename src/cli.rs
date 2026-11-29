@@ -17,6 +17,7 @@ use crate::materialize::{self, Options};
 use crate::rewrite::{Agent, Editor, Runner, Staging};
 use crate::safety::{HomeDir, Name, PathError};
 use crate::source::{Git, SourceCache};
+use crate::status;
 use crate::update::{self, AgentRewrite, Gate, Selection, Session};
 
 /// Download, adapt, and maintain third-party agent Skills in a user-owned
@@ -41,7 +42,8 @@ pub struct Cli {
 /// The v1 commands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// Report Collection drift, Destination drift, and known upstream updates.
+    /// Report Collection drift, Destination drift, and fetched upstream
+    /// updates, without writing anything or contacting any Source.
     Status,
     /// Fetch Sources and classify upstream changes without modifying any state.
     Check(SelectArgs),
@@ -173,19 +175,37 @@ impl Command {
 ///
 /// # Errors
 ///
-/// Returns an [`Error`] when the command fails or leaves Skills needing
-/// attention. Commands without behaviour yet report
-/// [`Error::NotImplemented`].
+/// Returns an [`Error`] when the command fails or leaves Skills, paths, or
+/// overview items needing attention.
 pub fn run(cli: &Cli) -> Result<(), Error> {
     match &cli.command {
+        Command::Status => run_status(cli),
         Command::Materialize(args) => run_materialize(cli, args),
         Command::Install(args) => run_install(cli, *args),
         Command::Check(args) => run_check(cli, args),
         Command::Update(args) if args.dry_run => run_check(cli, &args.select),
         Command::Update(args) => run_update(cli, args),
-        command => Err(Error::NotImplemented {
-            command: command.name(),
-        }),
+    }
+}
+
+fn run_status(cli: &Cli) -> Result<(), Error> {
+    let root = collection_root(cli)?;
+    let home = home_dir("locates the Source cache and the Destinations")?;
+    let machine_config = machine_config_path(cli, &home)?;
+    let install_state = install_state_path(&home)?;
+    let collection = Collection::load(&root)?;
+    let cache = source_cache(&home);
+    let context = status::Context {
+        cache: &cache,
+        machine_config: &machine_config,
+        home: &home,
+        install_state: &install_state,
+    };
+    let report = status::status(&collection, &context);
+    print!("{}", report.render());
+    match report.pending() {
+        0 => Ok(()),
+        count => Err(Error::StatusUnresolved { count }),
     }
 }
 
@@ -210,24 +230,8 @@ fn run_materialize(cli: &Cli, args: &MaterializeArgs) -> Result<(), Error> {
 fn run_install(cli: &Cli, args: InstallArgs) -> Result<(), Error> {
     let root = collection_root(cli)?;
     let home = home_dir("locates the Destinations")?;
-    let home_os = Some(home.as_path().as_os_str());
-    let machine_config = match &cli.machine_config {
-        Some(path) => path.clone(),
-        None => {
-            default_machine_config_path(std::env::var_os("XDG_CONFIG_HOME").as_deref(), home_os)
-                .ok_or_else(|| Error::Environment {
-                    message: "cannot locate machine.toml; pass `--machine-config`".to_owned(),
-                })?
-        }
-    };
-    let state = default_state_path(std::env::var_os("XDG_STATE_HOME").as_deref(), home_os)
-        .ok_or_else(|| {
-            Error::Environment {
-        message:
-            "cannot locate the install state; set `XDG_STATE_HOME` or `HOME` to an absolute path"
-                .to_owned(),
-    }
-        })?;
+    let machine_config = machine_config_path(cli, &home)?;
+    let state = install_state_path(&home)?;
     let collection = Collection::load(&root)?;
     let destinations = collection.destinations(&machine_config, &home)?;
     let options = install::Options {
@@ -336,6 +340,33 @@ fn collection_root(cli: &Cli) -> Result<PathBuf, Error> {
     }
 }
 
+/// `machine.toml`: `--machine-config`, else its XDG location.
+fn machine_config_path(cli: &Cli, home: &HomeDir) -> Result<PathBuf, Error> {
+    match &cli.machine_config {
+        Some(path) => Ok(path.clone()),
+        None => default_machine_config_path(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            Some(home.as_path().as_os_str()),
+        )
+        .ok_or_else(|| Error::Environment {
+            message: "cannot locate machine.toml; pass `--machine-config`".to_owned(),
+        }),
+    }
+}
+
+/// The ownership state of `install`, at its XDG location.
+fn install_state_path(home: &HomeDir) -> Result<PathBuf, Error> {
+    default_state_path(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        Some(home.as_path().as_os_str()),
+    )
+    .ok_or_else(|| Error::Environment {
+        message:
+            "cannot locate the install state; set `XDG_STATE_HOME` or `HOME` to an absolute path"
+                .to_owned(),
+    })
+}
+
 /// The home directory from `HOME`, which `purpose` describes.
 fn home_dir(purpose: &str) -> Result<HomeDir, Error> {
     std::env::var_os("HOME")
@@ -414,12 +445,10 @@ mod tests {
     }
 
     #[test]
-    fn run_reports_the_command_as_not_implemented() {
+    fn status_takes_no_options_of_its_own() {
         let cli = Cli::try_parse_from(["skill-curator", "status"]).unwrap();
-        assert!(matches!(
-            run(&cli),
-            Err(Error::NotImplemented { command: "status" })
-        ));
+        assert_eq!(cli.command, Command::Status);
+        assert!(Cli::try_parse_from(["skill-curator", "status", "--dry-run"]).is_err());
     }
 
     #[test]

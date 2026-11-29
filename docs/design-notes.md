@@ -119,7 +119,8 @@ Settled while charting the map (2026-11-05):
   headless server, with Claude Code and pi as the two target harnesses.
 - This repository holds only the tool. The user's Collection (Manifest, lock,
   Adaptation intents) is a separate user-owned repository; whether the tool
-  ships an example starter is undecided.
+  ships an example starter is undecided. (It does since issue #36: see
+  [Status overview and starter Collection](#status-overview-and-starter-collection).)
 - Copy, Adapt, and Composition are all in the first version.
 - The tool never calls a model API itself. It prepares the context and hands
   the rewrite to the user's agent, then validates and records the accepted
@@ -610,3 +611,68 @@ Implemented in
   ended by that Ctrl-C, `update` ends with exit code `130` too, leaving
   the Skill under review untouched; a program that exits with a failure
   status instead leads to the usual re-run, skip, or quit prompt.
+
+### Status overview and starter Collection
+
+Implemented in
+[status command, examples/starter-collection, and end-to-end integration tests](https://github.com/fuzoh/skill-curator/issues/36);
+`src/status.rs` is the reference. Choices made there:
+
+- `status` is read-only and offline: it writes nothing (not even the Source
+  cache or the install state) and contacts no Source. Upstream updates are
+  reported as last fetched by `check` or `update`.
+- The overview has three sections. **Collection**: per Skill, output drift
+  (`skills/<name>/` differs from the accepted output in `lock.toml`; for a
+  local Skill, edits not recorded yet), input drift (the inputs changed
+  since acceptance: the declared upstream Skill, the URL of its Source, the
+  written intent, the D1 or D2 rules, or the D2 rules of a Composition
+  input), Skills not accepted or recorded yet, a Skill turned local while
+  `lock.toml` still records its upstream provenance, and a `skills/<name>/`
+  without a `lock.toml` entry. A `skills/<name>/` that is missing or holds
+  a symbolic link, a special file, or a name that is not UTF-8 cannot be
+  hashed, so no command records it as it is: it needs attention whatever
+  the mode, and only `materialize --reset` (Copy and Adapt) or a repair by
+  hand is suggested, never `--accept`. `--reset` is never named for a Skill
+  whose declared upstream Skill differs from the pinned one: it refuses to
+  rebuild it and names `update`, which refuses to overwrite manual edits.
+  Restoring `skills/<name>/` from the Collection's Git history (or
+  `--accept`, for manual edits) is named instead, by `status` and by
+  `update` alike. **Sources**: each pinned upstream Skill (each Composition input)
+  against the candidate Revision of the Source cache: not fetched, no newer
+  Revision, a fetched Revision that leaves it unchanged, changes it, or no
+  longer contains it; or a fetched Revision that cannot be compared
+  because the pinned one is not in the cache (a cleared cache, or upstream
+  history rewritten). That last state names `check`, which fetches the
+  pinned Revision while the Source still holds it, and `update`, which
+  otherwise reviews the fetched Revision with a two-way comparison:
+  `status` is offline and cannot tell the two cases apart.
+  **Destinations**: the plan of `install --dry-run`:
+  locations not installed, outdated, pending prune, edited by hand, or not
+  managed by `skill-curator`.
+- Each finding names the command that resolves it. A finding is either a
+  change to apply (`update`, `materialize`, or `install` applies it) or an
+  item needing attention (manual edits, missing or unhashable directories,
+  inputs `lock.toml` does not record the rules of, an upstream Skill gone
+  from a fetched Revision, a failure). Input drift names `update` when it
+  needs another upstream Skill, a moved Source, or an agent rewrite
+  (written intent, D2 rules of an agent-assisted Skill or of a Composition
+  input), and `materialize` otherwise. `status` exits `1` only
+  when an item needs attention, like `check` and `install`; pending changes
+  alone exit `0`.
+- The cached state is read from the candidate ref the last fetch left in
+  the cache of the Source as declared now (the cache `check` fetches into),
+  without pinning anything; whether a pinned Revision differs is decided by
+  comparing the Git tree of the upstream path at both Revisions, the pinned
+  one being read from the cache of the URL it was fetched from when the
+  Source has moved. Only a missing object (`git rev-parse --verify
+  --quiet` exiting `1`) counts as absent; a cache that is not a usable
+  repository is reported as unreadable, never as not fetched.
+- Starter Collection: `examples/starter-collection/` holds one Skill per
+  mode (Copy, Adapt with a preset and D1 rules, Composition with a written
+  intent, local) and Fragments for two Destinations. Its only Source is
+  this repository, whose `examples/starter-source/` holds dummy upstream
+  Skills written for it under the project's license, so no third-party
+  Skill is redistributed. No `lock.toml` or `ATTRIBUTION.md` is committed:
+  the user produces them with `update`. The integration tests rebuild that
+  Source as a local Git repository and run the whole lifecycle on the
+  example offline, with a mock agent on `PATH`.

@@ -3,8 +3,8 @@
 A configurable tool for downloading, adapting, and maintaining AI coding-agent
 skills on the user's machine.
 
-**Status: early development.** `check`, `update`, `materialize`, and
-`install` are implemented; `status` is not implemented yet.
+**Status: early development.** `check`, `update`, `materialize`, `install`,
+and `status` are implemented.
 
 ## Building
 
@@ -17,6 +17,13 @@ cargo run -- --help
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the quality checks.
+
+## Example
+
+[`examples/starter-collection/`](examples/starter-collection/) is a minimal
+Collection with one Skill per curation mode and global instruction
+Fragments. Its upstream Skills are dummy Skills of this repository, in
+[`examples/starter-source/`](examples/starter-source/).
 
 ## Goals
 

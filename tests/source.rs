@@ -17,11 +17,15 @@ use skill_curator::collection::manifest::Source;
 use skill_curator::hash::tree_digest;
 use skill_curator::safety::{Name, PathError, RelativePath};
 use skill_curator::source::{
-    EntryProblem, ExtractedSkill, Git, LicenseWarningKind, NotFoundReason, SourceCache, SourceError,
+    CachedChange, CachedState, EntryProblem, ExtractedSkill, Git, LicenseWarningKind,
+    NotFoundReason, SourceCache, SourceError,
 };
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+/// Files below a directory, by relative path, with their contents.
+type Contents = Vec<(String, Vec<u8>)>;
 
 const MIT: &str = "MIT License\n\nCopyright (c) 2026 Upstream\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software.\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n";
 const APACHE: &str = "                                 Apache License\n                           Version 2.0, January 2004\n";
@@ -1018,5 +1022,195 @@ fn extracted_provenance_feeds_the_lock_and_attribution() -> TestResult {
             .ok_or_else(|| format!("missing or out of order: {expected}\n{text}"))?;
     }
     assert_eq!(attribution::render(&reparsed), text);
+    Ok(())
+}
+
+/// Every file below `dir` with its contents, to prove a read stays a read.
+fn contents(dir: &Path) -> Result<Contents, Box<dyn Error>> {
+    files(dir)?
+        .into_iter()
+        .map(|relative| {
+            let bytes = fs::read(dir.join(&relative))?;
+            Ok((relative, bytes))
+        })
+        .collect()
+}
+
+#[test]
+fn the_cached_state_compares_pinned_and_fetched_revisions_without_writing() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let upstream = sandbox.upstream("upstream")?;
+    upstream.write("skills/a/SKILL.md", "pinned\n")?;
+    upstream.write("skills/b/SKILL.md", "b\n")?;
+    let pinned = upstream.commit("pinned")?;
+    let cache = sandbox.cache();
+    let source_name = name("s")?;
+    let source = upstream.source();
+    let skill = path("skills/a")?;
+    let root = path(".")?;
+    let url = source.url.clone();
+
+    // Never fetched: nothing is created.
+    assert_eq!(
+        cache.cached_state(&source_name, &source, &pinned, &url, &skill)?,
+        CachedState::NotFetched
+    );
+    assert!(!cache.root().exists(), "no cache is created");
+
+    assert_eq!(cache.fetch(&source_name, &source)?, pinned);
+    for upstream_path in [&skill, &root] {
+        assert_eq!(
+            cache.cached_state(&source_name, &source, &pinned, &url, upstream_path)?,
+            CachedState::UpToDate
+        );
+    }
+
+    // Upstream changed another Skill only.
+    upstream.write("skills/b/SKILL.md", "b2\n")?;
+    let other = upstream.commit("other")?;
+    // Not fetched yet: the cache still knows only the pinned Revision.
+    assert_eq!(
+        cache.cached_state(&source_name, &source, &pinned, &url, &skill)?,
+        CachedState::UpToDate
+    );
+    assert_eq!(cache.fetch(&source_name, &source)?, other);
+    assert_eq!(
+        cache.cached_state(&source_name, &source, &pinned, &url, &skill)?,
+        CachedState::Fetched {
+            candidate: other.clone(),
+            change: CachedChange::Unchanged,
+        }
+    );
+    assert_eq!(
+        cache.cached_state(&source_name, &source, &pinned, &url, &root)?,
+        CachedState::Fetched {
+            candidate: other,
+            change: CachedChange::Changed,
+        }
+    );
+
+    // Upstream changed the Skill itself.
+    upstream.write("skills/a/SKILL.md", "changed\n")?;
+    let changed = upstream.commit("changed")?;
+    cache.fetch(&source_name, &source)?;
+    assert_eq!(
+        cache.cached_state(&source_name, &source, &pinned, &url, &skill)?,
+        CachedState::Fetched {
+            candidate: changed.clone(),
+            change: CachedChange::Changed,
+        }
+    );
+    // A pinned Revision the cache lacks cannot be compared.
+    let unknown = Revision::new(&"0".repeat(40))?;
+    assert_eq!(
+        cache.cached_state(&source_name, &source, &unknown, &url, &skill)?,
+        CachedState::Fetched {
+            candidate: changed,
+            change: CachedChange::PinnedNotCached,
+        }
+    );
+
+    // Upstream moved the Skill away, or replaced it with a file.
+    upstream.git(&["rm", "--quiet", "-r", "skills/a"])?;
+    upstream.write("skills/a", "not a directory\n")?;
+    let moved = upstream.commit("moved")?;
+    cache.fetch(&source_name, &source)?;
+    for upstream_path in [&skill, &path("skills/gone")?] {
+        assert_eq!(
+            cache.cached_state(&source_name, &source, &pinned, &url, upstream_path)?,
+            CachedState::Fetched {
+                candidate: moved.clone(),
+                change: CachedChange::Missing,
+            }
+        );
+    }
+
+    // Reading never writes to the cache, not even a pin, and never contacts
+    // the Source.
+    let before = contents(cache.root())?;
+    fs::remove_dir_all(&upstream.repository)?;
+    cache.cached_state(&source_name, &source, &pinned, &url, &skill)?;
+    cache.cached_state(&source_name, &source, &unknown, &url, &root)?;
+    assert_eq!(contents(cache.root())?, before);
+
+    // A Source `git` could misread is refused before `git` runs.
+    let misread = Source {
+        url: "--upload-pack=touch /tmp/x".to_owned(),
+        branch: None,
+    };
+    let err = cache
+        .cached_state(&source_name, &misread, &pinned, &url, &skill)
+        .err()
+        .ok_or("a misreadable Source was read")?;
+    assert!(matches!(err, SourceError::InvalidSource { .. }), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn the_cached_state_follows_a_moved_source_and_reports_an_unusable_cache() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let upstream = sandbox.upstream("upstream")?;
+    upstream.write("skills/a/SKILL.md", "pinned\n")?;
+    let pinned = upstream.commit("pinned")?;
+    let cache = sandbox.cache();
+    let source_name = name("s")?;
+    let old = upstream.source();
+    let skill = path("skills/a")?;
+    cache.fetch(&source_name, &old)?;
+
+    // The Source moved to an unrelated repository holding the same Skill
+    // and a new one: the candidate comes from the new URL, the pinned
+    // Revision from the cache of the old one.
+    let moved = sandbox.upstream("moved")?;
+    moved.write("skills/a/SKILL.md", "pinned\n")?;
+    moved.write("skills/b/SKILL.md", "b\n")?;
+    let candidate = moved.commit("moved")?;
+    let new = moved.source();
+    // Not fetched from the new URL yet.
+    assert_eq!(
+        cache.cached_state(&source_name, &new, &pinned, &old.url, &skill)?,
+        CachedState::NotFetched
+    );
+    assert_eq!(cache.fetch(&source_name, &new)?, candidate);
+    assert_eq!(
+        cache.cached_state(&source_name, &new, &pinned, &old.url, &skill)?,
+        CachedState::Fetched {
+            candidate: candidate.clone(),
+            change: CachedChange::Unchanged,
+        }
+    );
+    assert_eq!(
+        cache.cached_state(&source_name, &new, &pinned, &old.url, &path(".")?)?,
+        CachedState::Fetched {
+            candidate: candidate.clone(),
+            change: CachedChange::Changed,
+        }
+    );
+    // Without the cache of the old URL, nothing holds the pinned Revision.
+    assert_eq!(
+        cache.cached_state(&source_name, &new, &pinned, "file:///elsewhere.git", &skill)?,
+        CachedState::Fetched {
+            candidate,
+            change: CachedChange::PinnedNotCached,
+        }
+    );
+
+    // A cache directory that is not a usable repository is an error, not a
+    // Source that was never fetched.
+    let repositories = fs::read_dir(cache.root().join("sources"))?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<Result<Vec<_>, std::io::Error>>()?;
+    assert_eq!(repositories.len(), 2, "{repositories:?}");
+    for repository in &repositories {
+        fs::remove_dir_all(repository.join("objects"))?;
+        fs::remove_dir_all(repository.join("refs"))?;
+    }
+    for (source, url) in [(&new, &old.url), (&old, &new.url)] {
+        let err = cache
+            .cached_state(&source_name, source, &pinned, url, &skill)
+            .err()
+            .ok_or("an unusable cache was read as a cache")?;
+        assert!(matches!(err, SourceError::Git { .. }), "{err:?}");
+    }
     Ok(())
 }
