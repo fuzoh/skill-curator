@@ -540,7 +540,11 @@ Implemented in
     as `unchanged`: `det(R_old) == det(R_new)` with the same written intent
     (for a Composition, every input view and the D1 rules unchanged), or a
     deterministic Skill already equal to `det(R_new)`. Only the pinned
-    Revisions advance, without an agent.
+    Revisions advance, without an agent. A Copy or Adapt Skill whose D1/D2
+    rules changed since it was accepted is a no-op only when it is exactly
+    `det(R_new)`: a rule can leave upstream as it is and still change an
+    agent rewrite or an accepted manual edit, and a bump records the
+    current rules as applied. Otherwise it is `needs-agent`.
   - `deterministic-only`: a Copy Skill or an Adapt Skill without written
     intent whose accepted Skill is exactly `det(R_old)`, or that was never
     accepted. It is replaced with `det(R_new)`.
@@ -574,8 +578,15 @@ Implemented in
   directory and opens its `SKILL.md` in `$VISUAL`, else `$EDITOR` (a
   program and optional arguments split on spaces, no shell); the result is
   validated, D1-enforced, and diffed again. A failed edit keeps the
-  previous proposal.
-- Persistence is per Skill, at acceptance: `skills/<name>/` must still
+  previous proposal. The editor runs in the staging directory, whose only
+  entry is `output/`, and is given the absolute path of `SKILL.md`: in
+  `output/`, a relative `$EDITOR`, an empty or `.` entry in `PATH`, or a
+  project-local editor configuration would resolve to files the proposal
+  ships from upstream.
+- Persistence is per Skill, at acceptance: `lock.toml` is read again and
+  only the Skill's entry changes, so what another command recorded during
+  a long review (such as `materialize --accept`) is kept. `skills/<name>/`
+  must still
   hash to the accepted output the plan started from (or still be absent),
   else the Skill fails as changed and nothing is overwritten. The new
   directory is staged inside `skills/` and swapped in, then `lock.toml` is

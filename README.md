@@ -3,8 +3,8 @@
 A configurable tool for downloading, adapting, and maintaining AI coding-agent
 skills on the user's machine.
 
-**Status: early development.** `materialize` and `install` are implemented;
-`status`, `check`, and `update` are not implemented yet.
+**Status: early development.** `check`, `update`, `materialize`, and
+`install` are implemented; `status` is not implemented yet.
 
 ## Building
 
