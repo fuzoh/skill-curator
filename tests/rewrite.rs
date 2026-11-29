@@ -128,6 +128,14 @@ fn composition_job(current: bool) -> Result<Job, Box<dyn Error>> {
     })
 }
 
+/// Directory of the staging directories of these tests. Like the default
+/// root in the user's cache directory, it lies in a tree owned by the user
+/// (Cargo's target directory), not in the shared system temporary
+/// directory.
+fn staging_root() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("rewrite")
+}
+
 fn read(path: &Path) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(path)?)
 }
@@ -159,7 +167,7 @@ fn three_way_adaptation_staging_layout() -> TestResult {
         panic!("not a three-way Adaptation");
     };
     let current = job.current.clone().ok_or("no current")?;
-    let staging = Staging::create(job)?;
+    let staging = Staging::create(job, &staging_root())?;
     let root = staging.path();
 
     assert_read_only_view(&root.join("base"), &base)?;
@@ -220,7 +228,7 @@ fn two_way_fallback_adaptation_staging_layout() -> TestResult {
         panic!("not a two-way Adaptation");
     };
     let current = job.current.clone().ok_or("no current")?;
-    let staging = Staging::create(job)?;
+    let staging = Staging::create(job, &staging_root())?;
     let root = staging.path();
 
     assert_read_only_view(&root.join("upstream"), &upstream)?;
@@ -258,7 +266,7 @@ fn never_accepted_adaptation_staging_layout() -> TestResult {
     let Inputs::Adaptation { upstream, .. } = job.inputs.clone() else {
         panic!("not an Adaptation");
     };
-    let staging = Staging::create(job)?;
+    let staging = Staging::create(job, &staging_root())?;
     let root = staging.path();
 
     assert_read_only_view(&root.join("upstream"), &upstream)?;
@@ -294,7 +302,7 @@ fn composition_staging_layout() -> TestResult {
         panic!("not a Composition");
     };
     let current = job.current.clone().ok_or("no current")?;
-    let staging = Staging::create(job)?;
+    let staging = Staging::create(job, &staging_root())?;
     let root = staging.path();
 
     for (name, revisions) in &inputs {
@@ -342,7 +350,7 @@ fn composition_staging_layout() -> TestResult {
 
 #[test]
 fn first_composition_starts_with_an_empty_output() -> TestResult {
-    let staging = Staging::create(composition_job(false)?)?;
+    let staging = Staging::create(composition_job(false)?, &staging_root())?;
     assert_eq!(fs::read_dir(staging.output_dir())?.count(), 0);
     assert!(!staging.path().join("current").exists());
     assert!(!staging.path().join("diffs").exists());
@@ -398,7 +406,7 @@ fn composition_with_added_and_removed_inputs_staging_layout() -> TestResult {
     );
     inputs.insert(Name::new("gone")?, InputRevisions::Removed { old: None });
     let current = job.current.clone().ok_or("no current")?;
-    let staging = Staging::create(job)?;
+    let staging = Staging::create(job, &staging_root())?;
     let root = staging.path();
 
     assert_read_only_view(&root.join("inputs/writer"), &writer)?;
@@ -453,7 +461,7 @@ fn composition_with_one_removed_input_names_it() -> TestResult {
         panic!("not a Composition");
     };
     inputs.insert(Name::new("gone")?, InputRevisions::Removed { old: None });
-    let staging = Staging::create(job)?;
+    let staging = Staging::create(job, &staging_root())?;
     let brief = read(&staging.path().join("BRIEF.md"))?;
     assert!(
         brief.contains(
@@ -466,7 +474,7 @@ fn composition_with_one_removed_input_names_it() -> TestResult {
 
 #[test]
 fn staging_directory_is_removed_when_dropped() -> TestResult {
-    let staging = Staging::create(adaptation_job(true)?)?;
+    let staging = Staging::create(adaptation_job(true)?, &staging_root())?;
     let root = staging.path().to_path_buf();
     drop(staging);
     assert!(!root.exists());
@@ -537,6 +545,7 @@ fn run_script(agent: Agent, script: &Path, job: Job) -> Result<Proposal, Rewrite
         let result = rewrite(
             job.clone(),
             &runner,
+            &staging_root(),
             &mut Cursor::new(Vec::new()),
             &mut Vec::new(),
         );
@@ -568,6 +577,12 @@ fn mock_agent_rewrite_succeeds() -> TestResult {
         staging.display()
     );
     assert!(!staging.exists(), "the staging directory is removed");
+    // The agent runs in the staging root it was given, never in the shared
+    // system temporary directory.
+    assert_eq!(
+        staging.parent().map(fs::canonicalize).transpose()?,
+        Some(fs::canonicalize(staging_root())?)
+    );
 
     let expected = format!("{CURRENT_SKILL_MD}Wait for each answer.\n");
     assert_eq!(proposal.skill.skill_md()?, expected);
@@ -760,7 +775,9 @@ fn invalid_yaml_frontmatter_is_rejected() -> TestResult {
 
 #[test]
 fn symlinks_and_path_traversal_are_rejected() -> TestResult {
-    let outside = TempDir::new()?;
+    // On the file system of the staging directories, so that a hard link
+    // to it can be made.
+    let outside = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let secret = outside.path().join("secret");
     fs::write(&secret, "secret")?;
     let secret = secret.display();
@@ -953,6 +970,7 @@ fn run_manual(
         let result = rewrite(
             job.clone(),
             runner,
+            &staging_root(),
             &mut user,
             &mut Printed(Rc::clone(&printed)),
         );
@@ -1135,7 +1153,7 @@ fn unchanged_upstream_skill_has_no_diff() -> TestResult {
         base: Some(upstream.clone()),
         upstream,
     };
-    let staging = Staging::create(job)?;
+    let staging = Staging::create(job, &staging_root())?;
     assert!(!staging.path().join("diffs").exists());
     let brief = read(&staging.path().join("BRIEF.md"))?;
     assert!(

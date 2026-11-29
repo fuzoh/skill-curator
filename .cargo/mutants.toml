@@ -35,8 +35,9 @@ examine_globs = [
     "src/materialize.rs",
     # Agent rewrite handoff: refusal of symbolic links, hard links, special
     # files, and unsafe paths in the agent's `output/`, the `SKILL.md` and
-    # frontmatter checks, D1 re-enforcement, and read-only reference views
-    # whose removal never follows a link out of the staging directory.
+    # frontmatter checks, D1 re-enforcement, read-only reference views
+    # whose removal never follows a link out of the staging directory, and
+    # the private staging root outside the shared temporary directory.
     "src/rewrite/output.rs",
     "src/rewrite/staging.rs",
     # Update conflict handling.

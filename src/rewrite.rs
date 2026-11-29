@@ -2,9 +2,10 @@
 //! user's agent and validates the Skill it proposes.
 //!
 //! The tool never calls a model API. It prepares a temporary staging
-//! directory ([`Staging`]), lets an agent (`pi` by default, or `claude`) or
-//! the user ([`Agent::Manual`]) write the proposed Skill into its `output/`
-//! directory, then validates that directory, enforces the D1 frontmatter
+//! directory ([`Staging`], in skill-curator's cache directory, never in the
+//! shared system temporary directory), lets an agent (`pi` by default, or
+//! `claude`) or the user ([`Agent::Manual`]) write the proposed Skill into
+//! its `output/` directory, then validates that directory, enforces the D1 frontmatter
 //! rules again, and diffs the result against the accepted Skill
 //! (`accepted_local`) for review. Nothing is written to the Collection here;
 //! persisting an accepted [`Proposal`] is the caller's decision.
@@ -32,7 +33,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
 use crate::adaptation::{AdaptationError, SkillTree};
@@ -216,9 +217,11 @@ impl From<AdaptationError> for RewriteError {
     }
 }
 
-/// Runs one rewrite: prepares the staging directory for `job`, hands it to
-/// `runner`, then validates and diffs the proposed Skill. The staging
-/// directory is removed when this returns, whatever the outcome.
+/// Runs one rewrite: prepares the staging directory for `job` in
+/// `staging_root` (usually [`Staging::default_root`]; see
+/// [`Staging::create`]), hands it to `runner`, then validates and diffs the
+/// proposed Skill. The staging directory is removed when this returns,
+/// whatever the outcome.
 ///
 /// A rejected proposal is not dropped at once: the reason is printed and
 /// the user may fix `output/` by hand and confirm again, so the work of an
@@ -237,10 +240,11 @@ impl From<AdaptationError> for RewriteError {
 pub fn rewrite(
     job: Job,
     runner: &Runner,
+    staging_root: &Path,
     terminal_in: &mut dyn BufRead,
     terminal_out: &mut dyn Write,
 ) -> Result<Proposal, RewriteError> {
-    let staging = Staging::create(job)?;
+    let staging = Staging::create(job, staging_root)?;
     runner.run(&staging, terminal_in, terminal_out)?;
     loop {
         match staging.collect() {

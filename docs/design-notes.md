@@ -375,8 +375,13 @@ Choices made there:
   shows every file it had as removed, and `BRIEF.md` asks the agent to drop
   what it contributed.
 - The staging directory is a fresh `skill-curator-rewrite-*` directory in
-  the system temporary directory, removed when the rewrite ends, whatever
-  the outcome. It holds `BRIEF.md`, `base/`, `upstream/` (Adaptation),
+  `rewrite/` of the cache directory (`$XDG_CACHE_HOME/skill-curator/rewrite`,
+  else `~/.cache/skill-curator/rewrite`; missing directories are created
+  `0700`), removed when the rewrite ends, whatever the outcome. It is never
+  in the system temporary directory: agents read instruction files from
+  every directory above their working directory, and on Linux anyone can
+  create `/tmp/AGENTS.md` or `/tmp/CLAUDE.md`. Callers pass the location, so
+  tests use their own directory. It holds `BRIEF.md`, `base/`, `upstream/` (Adaptation),
   `inputs/<input>/` (Composition, one per declared input),
   `diffs/<name>.diff` (`upstream.diff` for an Adaptation, one per changed
   or removed Composition input; written only when there are changes), `current/`, and `output/`. Every view and `BRIEF.md` is
@@ -402,9 +407,12 @@ Choices made there:
   `BRIEF.md`. A non-zero exit discards the output. Manual mode starts
   nothing: it prints the staging directory and waits for Enter; `abort` or
   end of input stops the rewrite.
-- No agent may load a view file as instructions. `pi` reads context files
-  only from its working directory and the directories above it, and the
-  staging directory holds none. Claude Code also loads `CLAUDE.md`,
+- No agent may load a view file as instructions. `pi` and Claude Code read
+  context files (`AGENTS.md`, `CLAUDE.md`) from their working directory and
+  every directory above it, up to `/`, whatever the project trust. The
+  staging directory holds none, and the directories above it (the cache
+  directory and its parents) belong to the user or the system, so only the
+  user's own instruction files apply there. Claude Code also loads `CLAUDE.md`,
   `CLAUDE.local.md`, and rules files, and Skills in `.claude/skills/`, from
   directories below its working directory once it touches a file there, so
   an upstream Skill shipping one would reach it as instructions. `claude`
@@ -412,8 +420,8 @@ Choices made there:
   directory name>/**"]}'` and `--disable-slash-commands`, which also
   disables the user's own skills for that session. The pattern names the
   staging directory by its last component (the fixed prefix plus random
-  letters and digits), so no glob or JSON syntax from the temporary
-  directory path can reach it.
+  letters and digits), so no glob or JSON syntax from the staging root
+  path can reach it.
 - A rejected proposal (agent or manual) is not discarded at once: the
   reason is printed and the user may fix `output/` by hand and press Enter
   to validate it again. `abort` or end of input discards it with the

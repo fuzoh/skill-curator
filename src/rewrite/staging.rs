@@ -1,9 +1,10 @@
 //! The temporary staging directory of one rewrite: the brief, read-only
 //! reference views, and the writable `output/` directory.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
@@ -13,7 +14,8 @@ use super::{InputRevisions, Inputs, Job, Proposal, RewriteError, output};
 use crate::adaptation::SkillTree;
 use crate::collection::manifest::FrontmatterRules;
 use crate::diff::TreeDiff;
-use crate::safety::Name;
+use crate::safety::{HomeDir, Name};
+use crate::source::SourceCache;
 
 /// Instructions for the agent.
 pub const BRIEF_FILE: &str = "BRIEF.md";
@@ -30,8 +32,14 @@ pub const DIFFS_DIR: &str = "diffs";
 /// The writable directory receiving the proposed Skill.
 pub const OUTPUT_DIR: &str = "output";
 
-/// Prefix of staging directories in the system temporary directory.
+/// Prefix of staging directories.
 const STAGING_PREFIX: &str = "skill-curator-rewrite-";
+/// Directory of the staging directories, in skill-curator's cache
+/// directory.
+const STAGING_ROOT_NAME: &str = "rewrite";
+/// Mode of a staging root created by [`Staging::create`]: private to the
+/// user.
+const STAGING_ROOT_MODE: u32 = 0o700;
 /// Label of the old Revision of a Composition input in its diff.
 const OLD_LABEL: &str = "old";
 /// Label of the new Revision of a Composition input in its diff.
@@ -55,21 +63,44 @@ pub struct Staging {
 }
 
 impl Staging {
-    /// Prepares a new staging directory for `job` in the system temporary
-    /// directory: writes `BRIEF.md` and the reference views, makes them
-    /// read-only, and pre-populates `output/` with `accepted_local`, else
-    /// with `det(R_new)` for an Adaptation, else leaves it empty.
+    /// The default directory of staging directories: `rewrite/` in
+    /// skill-curator's cache directory (see [`SourceCache::default_root`]).
+    ///
+    /// Agents load instruction files (`AGENTS.md`, `CLAUDE.md`) from their
+    /// working directory and from every directory above it. A staging
+    /// directory in the system temporary directory would let anyone who can
+    /// write there, such as another user of a shared machine in `/tmp`,
+    /// direct the agent. The cache directory and its parents belong to the
+    /// user or to the system.
+    #[must_use]
+    pub fn default_root(xdg_cache_home: Option<&OsStr>, home: &HomeDir) -> PathBuf {
+        SourceCache::default_root(xdg_cache_home, home).join(STAGING_ROOT_NAME)
+    }
+
+    /// Prepares a new staging directory for `job` in `root`, usually
+    /// [`Staging::default_root`]: writes `BRIEF.md` and the reference
+    /// views, makes them read-only, and pre-populates `output/` with
+    /// `accepted_local`, else with `det(R_new)` for an Adaptation, else
+    /// leaves it empty.
+    ///
+    /// `root` and its missing parents are created private to the user
+    /// (`0700`). The agent reads instruction files from `root` and every
+    /// directory above it, so none of them may be writable by other users.
     ///
     /// # Errors
     ///
     /// Returns [`RewriteError::Staging`] or [`RewriteError::View`] when a
     /// file or directory cannot be written.
-    pub fn create(job: Job) -> Result<Self, RewriteError> {
-        let temp = std::env::temp_dir();
+    pub fn create(job: Job, root: &Path) -> Result<Self, RewriteError> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(STAGING_ROOT_MODE)
+            .create(root)
+            .map_err(staging_error(root))?;
         let dir = tempfile::Builder::new()
             .prefix(STAGING_PREFIX)
-            .tempdir()
-            .map_err(staging_error(&temp))?;
+            .tempdir_in(root)
+            .map_err(staging_error(root))?;
         let staging = Self {
             dir,
             skill: job.skill.clone(),
@@ -332,21 +363,82 @@ mod tests {
         }
     }
 
+    /// A staging root for one test, removed when dropped.
+    fn staging_root() -> TempDir {
+        TempDir::new().unwrap()
+    }
+
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_default_root_is_in_the_cache_directory_not_the_temporary_one() {
+        let home = HomeDir::new("/home/user").unwrap();
+        let cases = [
+            (None, "/home/user/.cache/skill-curator/rewrite"),
+            (Some("relative"), "/home/user/.cache/skill-curator/rewrite"),
+            (Some("/var/cache/me"), "/var/cache/me/skill-curator/rewrite"),
+        ];
+        for (xdg, expected) in cases {
+            let root = Staging::default_root(xdg.map(OsStr::new), &home);
+            assert_eq!(root, Path::new(expected), "{xdg:?}");
+            assert!(
+                !root.starts_with(std::env::temp_dir()),
+                "{}",
+                root.display()
+            );
+        }
+    }
+
+    #[test]
+    fn staging_directories_are_created_in_a_private_root() {
+        let parent = staging_root();
+        let root = parent.path().join("cache/skill-curator/rewrite");
+        let job = job(
+            Inputs::Adaptation {
+                base: None,
+                upstream: tree(&[("SKILL.md", "---\nname: grill\n---\nBody\n")]),
+            },
+            None,
+        );
+        let staging = Staging::create(job.clone(), &root).unwrap();
+        assert_eq!(staging.path().parent(), Some(root.as_path()));
+        let name = staging.path().file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(STAGING_PREFIX), "{name}");
+        for dir in [
+            "cache",
+            "cache/skill-curator",
+            "cache/skill-curator/rewrite",
+        ] {
+            assert_eq!(mode(&parent.path().join(dir)), STAGING_ROOT_MODE, "{dir}");
+        }
+        let path = staging.path().to_path_buf();
+        // A second rewrite reuses the root; the root outlives each staging
+        // directory.
+        let second = Staging::create(job, &root).unwrap();
+        assert_ne!(second.path(), path);
+        drop(staging);
+        drop(second);
+        assert!(!path.exists());
+        assert!(root.is_dir());
     }
 
     #[test]
     fn views_are_read_only_and_output_is_writable() {
         let upstream = tree(&[("SKILL.md", "---\nname: a\n---\nNew\n"), ("run.sh", "x")]);
         let base = tree(&[("SKILL.md", "---\nname: a\n---\nOld\n")]);
-        let staging = Staging::create(job(
-            Inputs::Adaptation {
-                base: Some(base),
-                upstream,
-            },
-            None,
-        ))
+        let root_dir = staging_root();
+        let staging = Staging::create(
+            job(
+                Inputs::Adaptation {
+                    base: Some(base),
+                    upstream,
+                },
+                None,
+            ),
+            root_dir.path(),
+        )
         .unwrap();
         let root = staging.path().to_path_buf();
         assert_eq!(mode(&root.join(BRIEF_FILE)), READ_ONLY_MODE);
@@ -379,15 +471,19 @@ mod tests {
         let locked = outside.path().join("locked");
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
-        let staging = Staging::create(job(
-            Inputs::Composition(BTreeMap::from([(
-                Name::new("a").unwrap(),
-                InputRevisions::Added {
-                    new: tree(&[("SKILL.md", "x")]),
-                },
-            )])),
-            None,
-        ))
+        let root_dir = staging_root();
+        let staging = Staging::create(
+            job(
+                Inputs::Composition(BTreeMap::from([(
+                    Name::new("a").unwrap(),
+                    InputRevisions::Added {
+                        new: tree(&[("SKILL.md", "x")]),
+                    },
+                )])),
+                None,
+            ),
+            root_dir.path(),
+        )
         .unwrap();
         std::os::unix::fs::symlink(&locked, staging.output_dir().join("link")).unwrap();
         drop(staging);
@@ -407,13 +503,17 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
-        let staging = Staging::create(job(
-            Inputs::Adaptation {
-                base: None,
-                upstream: tree(&[("SKILL.md", "---\nname: grill\n---\nBody\n")]),
-            },
-            None,
-        ))
+        let root_dir = staging_root();
+        let staging = Staging::create(
+            job(
+                Inputs::Adaptation {
+                    base: None,
+                    upstream: tree(&[("SKILL.md", "---\nname: grill\n---\nBody\n")]),
+                },
+                None,
+            ),
+            root_dir.path(),
+        )
         .unwrap();
         let root = staging.path().to_path_buf();
         let moved = outside.path().join("moved");

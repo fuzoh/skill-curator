@@ -6,9 +6,12 @@
 //! prints the staging directory and waits for the user to confirm.
 //!
 //! Every file in the reference views is data, so no agent may load one as
-//! instructions. `pi` loads context files only from its working directory
-//! and the directories above it, and the staging directory holds none.
-//! Claude Code also loads `CLAUDE.md` files and `.claude/skills/` Skills
+//! instructions. `pi` and `claude` both load instruction files (`AGENTS.md`,
+//! `CLAUDE.md`) from their working directory and from every directory above
+//! it, up to `/`. The staging directory holds none, and it lives in the
+//! user's cache directory ([`Staging::default_root`]), whose parents belong
+//! to the user or the system, never in a directory other users can write
+//! to such as `/tmp`. Claude Code also loads `CLAUDE.md` files and `.claude/skills/` Skills
 //! from the directories below its working directory as soon as it touches a
 //! file there, which would turn an upstream `CLAUDE.md` or a Skill nested in
 //! a view into instructions. `claude` is therefore started with every memory
@@ -180,8 +183,7 @@ impl Runner {
 ///
 /// `claudeMdExcludes` globs are matched against absolute paths. The pattern
 /// names the staging directory by its last component, so it holds no part
-/// of the temporary directory path, which could contain glob or JSON
-/// syntax: that component is the fixed staging prefix followed by random
+/// of the staging root path, which could contain glob or JSON syntax: that component is the fixed staging prefix followed by random
 /// ASCII letters and digits, and stays unique to this rewrite.
 fn claude_settings(staging: &Path) -> String {
     let name = staging
