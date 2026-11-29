@@ -3,15 +3,16 @@
 
 use crate::adaptation::SkillTree;
 use crate::collection::lock::{Lock, LockedSkill};
-use crate::collection::{Collection, Entry as DirEntry, SKILLS_DIR, attribution, inspect};
+use crate::collection::{
+    Collection, Entry as DirEntry, LOCK_FILE, SKILLS_DIR, attribution, inspect, load_lock,
+};
 use crate::materialize::swap_skill;
 use crate::safety::Name;
 
 use super::UpdateError;
 use super::plan::Entry;
 
-/// Writes accepted updates into a Collection, one Skill at a time, keeping
-/// the lock written so far.
+/// Writes accepted updates into a Collection, one Skill at a time.
 #[derive(Debug)]
 pub(super) struct Persister<'a> {
     collection: &'a Collection,
@@ -20,15 +21,20 @@ pub(super) struct Persister<'a> {
 
 impl<'a> Persister<'a> {
     pub(super) fn new(collection: &'a Collection) -> Self {
+        // Read again from disk before each Skill is persisted.
         Self {
             collection,
-            lock: collection.lock().clone(),
+            lock: Lock::default(),
         }
     }
 
     /// Records the update of Skill `name` described by `entry`, replacing
     /// `skills/<name>/` with `tree` when given, or keeping it when the
     /// update only advances the pinned Revisions.
+    ///
+    /// `lock.toml` is read again first, and only the entry of `name` is
+    /// changed in it, so what another command recorded during a long review
+    /// (such as `materialize --accept` of another Skill) is kept.
     ///
     /// Either the Skill directory and its `lock.toml` entry are both
     /// written, or neither is: when `lock.toml` cannot be written, the
@@ -49,6 +55,7 @@ impl<'a> Persister<'a> {
         tree: Option<&SkillTree>,
         entry: &Entry,
     ) -> Result<(), UpdateError> {
+        self.lock = load_lock(&self.collection.root().join(LOCK_FILE))?;
         self.check_unchanged(name, entry)?;
         let swapped = tree
             .map(|tree| swap_skill(self.collection, name, tree))

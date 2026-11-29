@@ -465,7 +465,7 @@ pub fn load_machine_config(path: &Path) -> Result<MachineConfig, CollectionError
 /// The declared format is checked before the rest of the file, so a lock
 /// written by a newer release is reported as such rather than as a schema
 /// error.
-fn load_lock(path: &Path) -> Result<Lock, CollectionError> {
+pub(crate) fn load_lock(path: &Path) -> Result<Lock, CollectionError> {
     let Some(text) = read_optional(path)? else {
         return Ok(Lock::default());
     };

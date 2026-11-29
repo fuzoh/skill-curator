@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
-use skill_curator::collection::Collection;
 use skill_curator::collection::lock::Lock;
+use skill_curator::collection::{Collection, CollectionError};
 use skill_curator::materialize;
 use skill_curator::rewrite::{self, Agent, Editor, Job, Proposal, RewriteError, Runner};
 use skill_curator::safety::{HomeDir, Name};
@@ -1187,6 +1187,47 @@ fn manual_edits_block_the_update_and_are_never_overwritten() -> TestResult {
 }
 
 #[test]
+fn what_another_command_records_during_the_update_is_kept() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.change_alpha()?;
+    let collection = fixture.load()?;
+    let plan = update::check(&collection, &fixture.cache()?, &skills(&["alpha"])?)?;
+    // While `update` waits, the user accepts a manual edit of `voiced` in
+    // another terminal.
+    fs::write(fixture.skill("voiced").join("README.md"), "Mine.\n")?;
+    let report = materialize::materialize(
+        &fixture.load()?,
+        &fixture.cache()?,
+        &materialize::Options {
+            accept: vec![name("voiced")?],
+            reset: Vec::new(),
+        },
+    )?;
+    assert_eq!(report.pending(), 0);
+    let voiced = fixture
+        .lock()?
+        .skills
+        .get(&name("voiced")?)
+        .cloned()
+        .ok_or("voiced is not locked")?;
+
+    let (report, _) = fixture.apply(&collection, plan, "y\n", &mut NoAgent, None)?;
+    assert_eq!(outcomes(&report), [("alpha", "Updated")]);
+    assert_eq!(
+        fixture.lock()?.skills.get(&name("voiced")?),
+        Some(&voiced),
+        "the acceptance of `voiced` was undone"
+    );
+    let report = materialize::materialize(
+        &fixture.load()?,
+        &fixture.cache()?,
+        &materialize::Options::default(),
+    )?;
+    assert_eq!(report.pending(), 0);
+    Ok(())
+}
+
+#[test]
 fn a_skill_whose_lock_cannot_be_written_is_put_back() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.change_alpha()?;
@@ -1194,18 +1235,27 @@ fn a_skill_whose_lock_cannot_be_written_is_put_back() -> TestResult {
     let plan = update::check(&collection, &fixture.cache()?, &skills(&["alpha"])?)?;
     let lock = fixture.collection().join("lock.toml");
     let lock_text = fs::read(&lock)?;
-    fs::remove_file(&lock)?;
-    fs::create_dir(&lock)?;
+    // `lock.toml` can still be read, and `skills/` written, but no file can
+    // be created next to `lock.toml` to replace it.
+    fs::set_permissions(fixture.collection(), fs::Permissions::from_mode(0o555))?;
     let alpha = fixture.read_skill("alpha")?;
-    let (report, _) = fixture.apply(&collection, plan, "y\n", &mut NoAgent, None)?;
-    assert!(matches!(
-        report.skills.as_slice(),
-        [(_, Outcome::Failed(UpdateError::Collection(_)))]
-    ));
+    let applied = fixture.apply(&collection, plan, "y\n", &mut NoAgent, None);
+    fs::set_permissions(fixture.collection(), fs::Permissions::from_mode(0o755))?;
+    let (report, _) = applied?;
+    assert!(
+        matches!(
+            report.skills.as_slice(),
+            [(
+                _,
+                Outcome::Failed(UpdateError::Collection(CollectionError::Write { .. }))
+            )]
+        ),
+        "{:?}",
+        report.skills
+    );
     assert_eq!(fixture.read_skill("alpha")?, alpha);
+    assert_eq!(fs::read(&lock)?, lock_text);
     fixture.assert_no_leftovers()?;
-    fs::remove_dir(&lock)?;
-    fs::write(&lock, lock_text)?;
     assert_eq!(
         statuses(&fixture.check(&skills(&["alpha"])?)?),
         [("alpha", Status::DeterministicOnly)]
