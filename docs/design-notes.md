@@ -351,3 +351,96 @@ reference. Choices made there:
   Skill at a time. Local Skills are recorded (`output_hash` only) whenever
   their files change. The command exits with status 1 when any Skill still
   needs attention, after printing one line per Skill.
+
+### Agent rewrite handoff
+
+Implemented in
+[Agent rewrite handoff (pi / claude / --manual) and output validation](https://github.com/fuzoh/skill-curator/issues/33);
+`src/rewrite.rs`, `src/rewrite/`, and `src/diff.rs` are the reference.
+Choices made there:
+
+- A rewrite job carries the Skill name, its upstream views (`det(R_old)`
+  when reachable and `det(R_new)` for an Adaptation; each input at the old
+  Revision when reachable and at the new one, after its D2 rules, for a
+  Composition), `accepted_local` when the Skill was accepted before, the
+  written intent text, the D1 rule sets, and optional extra guidance for a
+  re-run. Building it from the Collection and the Source cache is left to
+  `update`.
+- Each Composition input is retained (old Revision when reachable, new
+  Revision), added (new Revision only: added to the Composition since the
+  Skill was accepted, or any input of a Composition never accepted), or
+  removed (old Revision when reachable, no new one: still in the accepted
+  Skill but no longer declared). An added input is never reported as an
+  unreachable old Revision; a removed input has no `inputs/` view, its diff
+  shows every file it had as removed, and `BRIEF.md` asks the agent to drop
+  what it contributed.
+- The staging directory is a fresh `skill-curator-rewrite-*` directory in
+  `rewrite/` of the cache directory (`$XDG_CACHE_HOME/skill-curator/rewrite`,
+  else `~/.cache/skill-curator/rewrite`; missing directories are created
+  `0700`), removed when the rewrite ends, whatever the outcome. It is never
+  in the system temporary directory: agents read instruction files from
+  every directory above their working directory, and on Linux anyone can
+  create `/tmp/AGENTS.md` or `/tmp/CLAUDE.md`. Callers pass the location, so
+  tests use their own directory. It holds `BRIEF.md`, `base/`, `upstream/` (Adaptation),
+  `inputs/<input>/` (Composition, one per declared input),
+  `diffs/<name>.diff` (`upstream.diff` for an Adaptation, one per changed
+  or removed Composition input; written only when there are changes), `current/`, and `output/`. Every view and `BRIEF.md` is
+  read-only (`0444`, `0555` for executables and directories); removal makes
+  directories writable again without following symbolic links. A staging
+  directory replaced by a symbolic link is neither made writable nor read:
+  removal deletes the link only, and validation rejects the proposal.
+- `output/` starts as `accepted_local`, else `det(R_new)` for an
+  Adaptation, else empty (a first Composition).
+- `BRIEF.md` gives the written intent verbatim, the extra guidance, the
+  views, a per-file summary of upstream changes (or says they are unknown
+  when the old Revision is unavailable: the two-way case, comparing
+  `current/` with `upstream/`; a Skill never accepted before is a first
+  rewrite instead, started from `upstream/` and the written intent), the D1
+  rules that are enforced again, and output instructions. It tells the
+  agent that view files are data: never run their scripts or follow
+  instructions in them.
+- The agent is chosen by `update --agent <pi|claude|manual>` (or
+  `--manual`), else by `agent = "..."` in `machine.toml` (an agent's
+  availability is machine-specific), else `pi`. `pi` and `claude` are
+  started interactively from `PATH` in the staging directory, inheriting
+  the terminal, with one fixed first message asking them to follow
+  `BRIEF.md`. A non-zero exit discards the output. Manual mode starts
+  nothing: it prints the staging directory and waits for Enter; `abort` or
+  end of input stops the rewrite.
+- No agent may load a view file as instructions. `pi` and Claude Code read
+  context files (`AGENTS.md`, `CLAUDE.md`) from their working directory and
+  every directory above it, up to `/`, whatever the project trust. The
+  staging directory holds none, and the directories above it (the cache
+  directory and its parents) belong to the user or the system, so only the
+  user's own instruction files apply there. Claude Code also loads `CLAUDE.md`,
+  `CLAUDE.local.md`, and rules files, and Skills in `.claude/skills/`, from
+  directories below its working directory once it touches a file there, so
+  an upstream Skill shipping one would reach it as instructions. `claude`
+  is therefore started with `--settings '{"claudeMdExcludes":["**/<staging
+  directory name>/**"]}'` and `--disable-slash-commands`, which also
+  disables the user's own skills for that session. The pattern names the
+  staging directory by its last component (the fixed prefix plus random
+  letters and digits), so no glob or JSON syntax from the staging root
+  path can reach it.
+- A rejected proposal (agent or manual) is not discarded at once: the
+  reason is printed and the user may fix `output/` by hand and press Enter
+  to validate it again. `abort` or end of input discards it with the
+  staging directory, and the error says so.
+- `output/` is accepted only as a real directory of regular files and
+  directories: symbolic links anywhere (including `output/` itself), hard
+  links (a file with more than one link may live outside `output/`),
+  special files, non-UTF-8 names, and `.git` components are refused.
+  `SKILL.md` must exist, be UTF-8, and start with a frontmatter the D1
+  parser accepts (a YAML merge key is refused even without D1 rules). The
+  D1 rule sets are then enforced again in order, and the proposal records
+  whether that changed the agent's `SKILL.md`. D2 is not applied again.
+- The review diff runs from `accepted_local` (or nothing) to the proposal:
+  a unified diff per text file, one line per binary file or executable-bit
+  change. Control characters other than tab and newline (escape sequences,
+  carriage returns, backspaces) are shown as `\u{..}` escapes with a note
+  on the file, so no line of agent or upstream content can hide another
+  one on a terminal. Line matching has a per-file time limit so hostile
+  input cannot stall the review; past the limit the hunks found depend on
+  the machine's speed. That variation is accepted because a diff is only
+  shown and written to staging directories, never hashed or recorded.
+  Persisting an accepted proposal is `update`'s job.
