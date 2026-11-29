@@ -19,8 +19,8 @@ use skill_curator::adaptation::{SkillFile, SkillTree};
 use skill_curator::collection::manifest::FrontmatterRules;
 use skill_curator::diff::Change;
 use skill_curator::rewrite::{
-    AGENT_PROMPT, Agent, InputRevisions, Inputs, Job, OutputError, Proposal, RewriteError, Runner,
-    Staging, rewrite,
+    AGENT_PROMPT, Agent, Editor, InputRevisions, Inputs, Job, OutputError, Proposal, RewriteError,
+    Runner, Staging, edit, rewrite,
 };
 use skill_curator::safety::{Name, RelativePath};
 use tempfile::TempDir;
@@ -1163,5 +1163,48 @@ fn unchanged_upstream_skill_has_no_diff() -> TestResult {
         "{brief}"
     );
     assert!(!brief.contains("diffs/upstream.diff"), "{brief}");
+    Ok(())
+}
+
+#[test]
+fn the_editor_never_runs_a_program_shipped_in_the_proposed_skill() -> TestResult {
+    let dir = TempDir::new()?;
+    let marker = dir.path().join("planted-ran");
+    let listing = dir.path().join("working-directory");
+    // A proposal shipping an executable at its root, named like the editor.
+    let mut proposal = tree(&[("SKILL.md", CURRENT_SKILL_MD)])?;
+    proposal.insert(
+        RelativePath::exact("skill-curator-test-editor")?,
+        SkillFile {
+            contents: format!("#!/bin/sh\ntouch '{}'\n", marker.display()).into_bytes(),
+            executable: true,
+        },
+    );
+    // The editor looks itself up with an empty `PATH` entry first, which
+    // means its working directory, records that directory, then edits the
+    // file it was given.
+    let script = format!(
+        "PATH=\":$PATH\"; if command -v skill-curator-test-editor >/dev/null 2>&1; then skill-curator-test-editor; fi; ls -A > '{}'; printf 'Edited.\\n' >> \"$1\"",
+        listing.display()
+    );
+    let editor = Editor::new("sh", ["-c", script.as_str(), "editor"]);
+    let root = TempDir::new()?;
+    let mut terminal_out = Vec::new();
+    let edited = edit(
+        &adaptation_job(true)?,
+        &proposal,
+        &editor,
+        root.path(),
+        &mut Cursor::new(Vec::new()),
+        &mut terminal_out,
+    )?;
+    assert!(!marker.exists(), "the planted program ran");
+    // The working directory holds nothing from the proposal.
+    assert_eq!(read(&listing)?, "output\n");
+    let skill_md = edited
+        .skill
+        .get(&RelativePath::exact("SKILL.md")?)
+        .ok_or("no SKILL.md")?;
+    assert!(String::from_utf8(skill_md.contents.clone())?.ends_with("Edited.\n"));
     Ok(())
 }

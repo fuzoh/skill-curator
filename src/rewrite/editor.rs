@@ -53,8 +53,16 @@ impl Editor {
     }
 
     /// Edits `file`, with `dir` as working directory, and returns once the
-    /// editor exited successfully.
+    /// editor exited successfully. A relative `file` is made absolute first,
+    /// against the current working directory, so it names the same file in
+    /// `dir`. `dir` must hold nothing the user did not choose to trust: a
+    /// relative program, or an empty or `.` entry in `PATH`, is resolved in
+    /// it.
     pub(super) fn open(&self, file: &Path, dir: &Path) -> Result<(), RewriteError> {
+        let file = std::path::absolute(file).map_err(|source| RewriteError::EditorSpawn {
+            program: self.program.clone(),
+            source,
+        })?;
         let status = Command::new(&self.program)
             .args(&self.args)
             .arg(file)

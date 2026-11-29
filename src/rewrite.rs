@@ -309,7 +309,13 @@ pub fn edit(
     )
     .and_then(|()| terminal_out.flush())
     .map_err(RewriteError::Terminal)?;
-    editor.open(&output.join(crate::collection::SKILL_FILE), &output)?;
+    // The editor runs in the staging directory, whose only entry is
+    // `output/`, never in `output/` itself: that holds the proposal's files,
+    // from upstream through the agent, and a program looked up there (a
+    // relative `$EDITOR`, or an empty or `.` entry in `PATH`) or a
+    // project-local editor configuration would come from a third-party
+    // Skill.
+    editor.open(&output.join(crate::collection::SKILL_FILE), staging.path())?;
     collect_valid(&staging, terminal_in, terminal_out)
 }
 
