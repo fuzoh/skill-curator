@@ -1,0 +1,62 @@
+# Example Collection for skill-curator: one Skill per curation mode, and
+# global instruction Fragments. See README.md.
+
+# The only Source: this repository, whose examples/starter-source/ holds two
+# dummy upstream Skills. Replace it with the repositories you curate from.
+[sources.starter]
+url = "https://github.com/fuzoh/skill-curator.git"
+
+# A reusable D2 rule set: drop upstream evaluation files.
+[presets.no-evals]
+files = { exclude = ["evals"] }
+
+# Copy: installed exactly as upstream ships it.
+[skills.commit-message]
+mode = "copy"
+source = "starter"
+upstream_path = "examples/starter-source/skills/commit-message"
+
+# Adapt: deterministic rules only. D2 drops `evals/` through the preset, then
+# D1 rewrites the frontmatter. Add `intent = "intents/<skill>.md"` to hand
+# further changes to your agent.
+[skills.code-review]
+mode = "adapt"
+source = "starter"
+upstream_path = "examples/starter-source/skills/code-review"
+presets = ["no-evals"]
+frontmatter = { set = { description = "Review a change in three passes: correctness, tests, clarity." }, remove = ["license"] }
+
+# Composition: one Skill written by your agent from two upstream Skills and a
+# written intent. The D1 rules are enforced on whatever the agent proposes.
+[skills.review-and-commit]
+mode = "composition"
+intent = "intents/review-and-commit.md"
+frontmatter = { set = { name = "review-and-commit", description = "Review the staged change, then write its commit message." } }
+
+[skills.review-and-commit.inputs.review]
+source = "starter"
+upstream_path = "examples/starter-source/skills/code-review"
+files = { exclude = ["evals"] }
+
+[skills.review-and-commit.inputs.commit]
+source = "starter"
+upstream_path = "examples/starter-source/skills/commit-message"
+
+# Local: authored in this Collection, under skills/project-notes/.
+[skills.project-notes]
+mode = "local"
+
+# Destinations: where `install` copies the accepted Skills, and the global
+# instruction files it assembles from Fragments, in the order listed.
+[destinations.claude]
+harness = "claude-code"
+instructions = { file = "~/.claude/CLAUDE.md", fragments = ["fragments/general.md", "fragments/git.md"] }
+
+[destinations.pi]
+harness = "pi"
+instructions = { file = "~/.pi/agent/AGENTS.md", fragments = ["fragments/general.md"] }
+
+# Disabled unless a machine enables it in ~/.config/skill-curator/machine.toml.
+[destinations.codex]
+harness = "codex"
+enabled = false
