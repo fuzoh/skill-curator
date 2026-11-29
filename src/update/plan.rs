@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use crate::adaptation::files::{FileFilter, FilesError};
 use crate::adaptation::{AdaptationError, Rules, SkillTree, det};
 use crate::collection::lock::{AppliedInputs, LockedSkill, Provenance, Revision};
-use crate::collection::manifest::{CompositionSkill, FileRules, Skill, Source};
+use crate::collection::manifest::{CompositionSkill, FileRules, FrontmatterRules, Skill, Source};
 use crate::collection::{Collection, CollectionError, Entry as DirEntry, LOCK_FILE, SKILLS_DIR};
 use crate::diff::{TreeDiff, escape_controls};
 use crate::hash::Digest;
@@ -703,8 +703,18 @@ impl Planner<'_> {
             }
         };
         let intent_changed = intent_changed(locked, &entry, agent);
+        let rules_changed = rules_changed(locked, &entry);
         let accepted = self.accepted(name)?;
-        if !intent_changed && (base.as_ref() == Some(&new) || (!agent && accepted == new)) {
+        // `base == new` proves that upstream changes nothing once adapted,
+        // but not that the accepted Skill follows rules changed since it was
+        // accepted: a rule can leave upstream as it is and still change what
+        // an agent rewrite or an accepted manual edit wrote. Recording the
+        // current rules is then only true when the accepted Skill is exactly
+        // `det(R_new)`.
+        let adapted = !rules_changed || accepted == new;
+        if !intent_changed
+            && ((adapted && base.as_ref() == Some(&new)) || (!agent && accepted == new))
+        {
             return Ok(Classified::new(
                 Status::NoOp,
                 format!(
@@ -727,6 +737,8 @@ impl Planner<'_> {
         }
         let reason = if intent_changed {
             "the written intent changed"
+        } else if !adapted && base.as_ref() == Some(&new) {
+            "the frontmatter or file rules (D1/D2) changed since the Skill was accepted"
         } else if agent {
             "the upstream change must be merged into the agent-assisted Adaptation"
         } else if base.is_none() {
@@ -875,6 +887,15 @@ fn intent_changed(locked: &LockedSkill, entry: &Entry, agent: bool) -> bool {
         Some(applied) => applied.intent_hash.as_ref() != current,
         None => agent,
     }
+}
+
+/// Whether the frontmatter (D1) or file (D2) rules differ from the ones the
+/// accepted Skill was produced with. Without a record, they are assumed to.
+fn rules_changed(locked: &LockedSkill, entry: &Entry) -> bool {
+    fn rules(applied: Option<&AppliedInputs>) -> Option<(&[FileRules], &[FrontmatterRules])> {
+        applied.map(|applied| (applied.files.as_slice(), applied.frontmatter.as_slice()))
+    }
+    rules(locked.applied.as_ref()) != rules(entry.applied.as_ref())
 }
 
 /// The rules recorded in `applied`.

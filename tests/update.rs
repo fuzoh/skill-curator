@@ -19,6 +19,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use skill_curator::collection::Collection;
 use skill_curator::collection::lock::Lock;
+use skill_curator::materialize;
 use skill_curator::rewrite::{self, Agent, Editor, Job, Proposal, RewriteError, Runner};
 use skill_curator::safety::{HomeDir, Name};
 use skill_curator::source::{Git, SourceCache};
@@ -795,6 +796,83 @@ fn a_no_op_upstream_change_advances_the_revision_without_an_agent() -> TestResul
             .count(),
         0
     );
+    Ok(())
+}
+
+#[test]
+fn a_rule_change_is_never_recorded_as_applied_to_a_skill_that_does_not_follow_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    // An accepted manual edit of the agent-assisted `voiced`.
+    let edited = fixture
+        .read_skill("voiced")?
+        .replace("name: alpha", "name: custom");
+    fs::write(fixture.skill("voiced").join("SKILL.md"), &edited)?;
+    let report = materialize::materialize(
+        &fixture.load()?,
+        &fixture.cache()?,
+        &materialize::Options {
+            accept: vec![name("voiced")?],
+            reset: Vec::new(),
+        },
+    )?;
+    assert_eq!(report.pending(), 0);
+    // A D1 rule that leaves upstream as it is (it is already `alpha`), for
+    // `voiced` and for `trimmed`, still exactly its deterministic adaptation.
+    let manifest = fixture.collection().join("manifest.toml");
+    let declared = fs::read_to_string(&manifest)?;
+    let changed = declared
+        .replace(
+            "intent = \"intents/voiced.md\"\nfrontmatter = { remove = [\"icon\"] }",
+            "intent = \"intents/voiced.md\"\nfrontmatter = { remove = [\"icon\"], set = { name = \"alpha\" } }",
+        )
+        .replace(
+            "upstream_path = \"skills/alpha\"\nfrontmatter = { remove = [\"icon\"] }",
+            "upstream_path = \"skills/alpha\"\nfrontmatter = { remove = [\"icon\"], set = { name = \"alpha\" } }",
+        );
+    assert_eq!(changed.matches("set = { name = \"alpha\" }").count(), 2);
+    fs::write(&manifest, changed)?;
+
+    let plan = fixture.check(&skills(&["trimmed", "voiced"])?)?;
+    assert_eq!(
+        statuses(&plan),
+        [("trimmed", Status::NoOp), ("voiced", Status::NeedsAgent)]
+    );
+    let detail = planned(&plan, "voiced")?.detail();
+    assert!(detail.contains("rules (D1/D2) changed"), "{detail}");
+
+    let (report, printed) = fixture.update(skills(&["trimmed", "voiced"])?, "y\na\n")?;
+    assert_eq!(
+        outcomes(&report),
+        [("trimmed", "Bumped"), ("voiced", "Accepted")],
+        "{printed}"
+    );
+    assert!(
+        fixture
+            .read_skill("voiced")?
+            .starts_with("---\nname: alpha\n")
+    );
+    assert_eq!(
+        statuses(&fixture.check(&skills(&["trimmed", "voiced"])?)?),
+        [
+            ("trimmed", Status::Unchanged),
+            ("voiced", Status::Unchanged)
+        ]
+    );
+    // `lock.toml` tells the truth: `materialize` has nothing left to replay.
+    let report = materialize::materialize(
+        &fixture.load()?,
+        &fixture.cache()?,
+        &materialize::Options::default(),
+    )?;
+    for (skill, outcome) in &report.skills {
+        if ["trimmed", "voiced"].contains(&skill.as_str()) {
+            assert!(
+                matches!(outcome, materialize::Outcome::Unchanged),
+                "{skill}: {}",
+                outcome.describe(skill)
+            );
+        }
+    }
     Ok(())
 }
 
