@@ -82,11 +82,11 @@ impl From<FrontmatterError> for HarnessError {
 /// The accepted Skill `skill` as installed in a Destination for `harness`
 /// with the install-time D1 `rules`.
 ///
-/// For Codex, a Skill is manual-only when `disable-model-invocation: true`
-/// is in the accepted `SKILL.md` or is set by the Destination's rules. Reading
-/// the accepted `SKILL.md` lets those rules strip the key (which Codex's
-/// validator rejects) without losing the translation; reading the result
-/// honours a Destination that makes a Skill manual-only itself.
+/// For Codex, a Skill is manual-only when the installed `SKILL.md` has
+/// `disable-model-invocation: true`, so a Destination rule that sets the key
+/// (to `true` or `false`) decides. When the Destination's rules remove the
+/// key (which Codex's validator rejects), the accepted `SKILL.md` decides, so
+/// stripping it keeps the translation.
 ///
 /// # Errors
 ///
@@ -110,8 +110,10 @@ pub fn adapt(
             Some(SkillDocument::parse(&text)?)
         };
         let installed = after.as_ref().unwrap_or(&before);
-        let manual_only = is_true(before.entry(DISABLE_MODEL_INVOCATION))
-            || is_true(installed.entry(DISABLE_MODEL_INVOCATION));
+        let manual_only = match installed.entry(DISABLE_MODEL_INVOCATION) {
+            Some(entry) => is_true(Some(entry)),
+            None => is_true(before.entry(DISABLE_MODEL_INVOCATION)),
+        };
         let metadata = RelativePath::exact(CODEX_METADATA_FILE).map_err(|reason| {
             AdaptationError::UnsafePath {
                 path: CODEX_METADATA_FILE.to_owned(),
@@ -252,10 +254,25 @@ mod tests {
             CODEX_MANUAL_ONLY_POLICY.as_bytes()
         );
         assert_eq!(adapted.tree.skill_md().unwrap(), MANUAL);
-        // A rule setting it to `false` does not override the accepted Skill.
+        // A rule setting it to `false` lets Codex invoke the Skill
+        // implicitly in this Destination: no metadata file contradicts the
+        // installed `SKILL.md`.
         let adapted = adapt(
             Harness::Codex,
             &rules("set = { disable-model-invocation = false }"),
+            &tree(MANUAL),
+        )
+        .unwrap();
+        assert!(adapted.tree.get(&metadata()).is_none());
+        assert_eq!(
+            adapted.tree.skill_md().unwrap(),
+            "---\nname: commit\ndescription: Commit.\ndisable-model-invocation: false\n---\nBody\n"
+        );
+        // `keep_only` without the key strips it like `remove`: the accepted
+        // Skill still decides.
+        let adapted = adapt(
+            Harness::Codex,
+            &rules("keep_only = ['name', 'description']"),
             &tree(MANUAL),
         )
         .unwrap();
@@ -367,6 +384,20 @@ mod tests {
         .unwrap();
         assert!(set_manual.warnings.is_empty(), "{:?}", set_manual.warnings);
         assert!(set_manual.tree.get(&metadata()).is_some());
+        // Made implicit by the Destination's rules: warned about.
+        let set_implicit = adapt(
+            Harness::Codex,
+            &rules("set = { disable-model-invocation = false }"),
+            &manual,
+        )
+        .unwrap();
+        assert_eq!(
+            set_implicit.warnings.len(),
+            1,
+            "{:?}",
+            set_implicit.warnings
+        );
+        assert!(set_implicit.tree.get(&metadata()).is_none());
         assert!(
             adapt(Harness::Pi, &FrontmatterRules::default(), &implicit)
                 .unwrap()
