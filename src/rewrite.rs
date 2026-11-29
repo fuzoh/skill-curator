@@ -23,8 +23,13 @@
 //!
 //! Everything but `output/` is read-only. Files downloaded from a Source are
 //! data for the agent to read; the brief tells it never to run them.
+//!
+//! During review, the user may also edit a proposal by hand ([`edit`]): it is
+//! written into the `output/` directory of a new staging directory, opened
+//! in the user's [`Editor`], then validated and diffed the same way.
 
 mod brief;
+mod editor;
 mod output;
 mod runner;
 mod staging;
@@ -41,6 +46,7 @@ use crate::collection::manifest::FrontmatterRules;
 use crate::diff::TreeDiff;
 use crate::safety::Name;
 
+pub use editor::Editor;
 pub use output::OutputError;
 pub use runner::{AGENT_PROMPT, Agent, Runner};
 pub use staging::{
@@ -153,6 +159,19 @@ pub enum RewriteError {
         /// How it exited.
         status: ExitStatus,
     },
+    /// The user's editor could not be started.
+    EditorSpawn {
+        /// Program that was run.
+        program: OsString,
+        /// Underlying error.
+        source: io::Error,
+    },
+    /// The user's editor exited with a failure status; the edits are
+    /// discarded.
+    EditorFailed {
+        /// How it exited.
+        status: ExitStatus,
+    },
     /// The user stopped a manual rewrite instead of confirming it.
     Aborted,
     /// The terminal could not be read or written.
@@ -184,6 +203,14 @@ impl fmt::Display for RewriteError {
                 f,
                 "{agent} failed ({status}); its proposed Skill was discarded"
             ),
+            Self::EditorSpawn { program, source } => write!(
+                f,
+                "cannot start the editor `{}`: {source}; set `VISUAL` or `EDITOR` to an installed editor",
+                program.to_string_lossy()
+            ),
+            Self::EditorFailed { status } => {
+                write!(f, "the editor failed ({status}); the edits were discarded")
+            }
             Self::Aborted => f.write_str("the rewrite was stopped; nothing was accepted"),
             Self::Terminal(err) => write!(f, "cannot use the terminal: {err}"),
             Self::Output(err) => {
@@ -196,11 +223,13 @@ impl fmt::Display for RewriteError {
 impl std::error::Error for RewriteError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Staging { source, .. } | Self::Spawn { source, .. } => Some(source),
+            Self::Staging { source, .. }
+            | Self::Spawn { source, .. }
+            | Self::EditorSpawn { source, .. } => Some(source),
             Self::Terminal(err) => Some(err),
             Self::View(err) => Some(err),
             Self::Output(err) => Some(err),
-            Self::AgentFailed { .. } | Self::Aborted => None,
+            Self::AgentFailed { .. } | Self::EditorFailed { .. } | Self::Aborted => None,
         }
     }
 }
@@ -246,6 +275,52 @@ pub fn rewrite(
 ) -> Result<Proposal, RewriteError> {
     let staging = Staging::create(job, staging_root)?;
     runner.run(&staging, terminal_in, terminal_out)?;
+    collect_valid(&staging, terminal_in, terminal_out)
+}
+
+/// Lets the user edit the proposed Skill `proposal` of `job` by hand: writes
+/// it into the `output/` directory of a new staging directory in
+/// `staging_root`, opens its `SKILL.md` in `editor`, then validates and
+/// diffs the result against the `accepted_local` of `job` as
+/// [`rewrite`] does, enforcing the D1 rules of `job` again. The staging
+/// directory is removed when this returns, whatever the outcome.
+///
+/// # Errors
+///
+/// Returns a [`RewriteError`] when the staging directory cannot be
+/// prepared, the editor cannot be started or fails, or the edited Skill is
+/// rejected and the user stops instead of fixing it. `proposal` itself is
+/// never changed.
+pub fn edit(
+    job: &Job,
+    proposal: &SkillTree,
+    editor: &Editor,
+    staging_root: &Path,
+    terminal_in: &mut dyn BufRead,
+    terminal_out: &mut dyn Write,
+) -> Result<Proposal, RewriteError> {
+    let staging = Staging::for_edit(job, proposal, staging_root)?;
+    let output = staging.output_dir();
+    writeln!(
+        terminal_out,
+        "Editing the proposed Skill `{}` in {}/ (its other files are there too)",
+        staging.skill(),
+        output.display()
+    )
+    .and_then(|()| terminal_out.flush())
+    .map_err(RewriteError::Terminal)?;
+    editor.open(&output.join(crate::collection::SKILL_FILE), &output)?;
+    collect_valid(&staging, terminal_in, terminal_out)
+}
+
+/// Validates and diffs the proposed Skill of `staging`. A rejected proposal
+/// is not dropped at once: the reason is printed and the user may fix
+/// `output/` by hand and confirm again, or stop.
+fn collect_valid(
+    staging: &Staging,
+    terminal_in: &mut dyn BufRead,
+    terminal_out: &mut dyn Write,
+) -> Result<Proposal, RewriteError> {
     loop {
         match staging.collect() {
             Err(RewriteError::Output(err)) => {
