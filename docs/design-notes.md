@@ -444,3 +444,77 @@ Choices made there:
   the machine's speed. That variation is accepted because a diff is only
   shown and written to staging directories, never hashed or recorded.
   Persisting an accepted proposal is `update`'s job.
+
+### Materialised install and ownership state
+
+Implemented in
+[Materialised install, harness transforms, Fragments assembly, and ownership tracking](https://github.com/fuzoh/skill-curator/issues/35);
+`src/install.rs` and `src/install/` are the reference. Choices made there:
+
+- `install` installs only accepted Skills: a declared Skill without a
+  `lock.toml` entry, reached through a symbolic link, or whose `skills/`
+  directory no longer hashes to `output_hash` is reported and installed
+  nowhere, and its installed copies are kept rather than pruned.
+- Every Skill directory and instruction file is written as regular files
+  (`0644`, or `0755` for executables) through a staging entry next to it
+  and a rename, never as a symbolic link. A Skills directory that is itself
+  a symbolic link is refused; symbolic links among its ancestors (such as
+  `~/.claude` linked into a dotfiles repository) are followed and resolved.
+  No location may resolve into the Collection or into another enabled
+  Destination's location.
+- The ownership state is one machine-local file,
+  `$XDG_STATE_HOME/skill-curator/install.toml` (absolute values only), else
+  `~/.local/state/skill-curator/install.toml`, never inside a Destination.
+  It starts with `format = 1` and records the canonical root of the
+  Collection it belongs to, then each managed Skill by absolute Skills
+  directory and name, and each managed instruction file by absolute path,
+  with the hash of what was written (for a Skill, its files and whether
+  each is executable, so a `chmod` counts as an edit). An added location is
+  recorded before it is written, a replaced or removed one after.
+- A location the state does not record is unmanaged and is never written or
+  deleted, even with `--force` and even when its content is identical to
+  what `install` would write; there is no command to adopt it. The copy has
+  to be removed (or renamed) by hand first.
+- A managed location whose hash differs from the record has manual edits:
+  it is neither overwritten nor pruned unless `--force` is passed. A managed
+  copy deleted by hand is added again, because a Destination holds copies of
+  the Collection, which stays the place for edits. (`materialize` treats a
+  missing `skills/` directory as manual edits instead, because `skills/` is
+  where the user's accepted edits live.)
+- Managed Skills no longer declared, and the managed locations of a
+  Destination that was disabled, removed, or moved, are pruned. A recorded
+  location that resolves to one an enabled Destination writes, spelled
+  another way or itself replaced by a symbolic link to it, is taken over
+  under the new spelling. A recorded location that can no longer be pruned
+  without following a symbolic link (or that is no longer a directory, or
+  resolves into the Collection) is reported and left in place; `--force`
+  makes the state forget it.
+- The state belongs to one Collection. Installing from another Collection
+  (a fork or a scratch Collection given with `--collection`) is refused
+  before anything is planned, `--dry-run` and `--force` included, unless
+  `--switch-collection` is passed; the other Collection then owns the
+  state, and what only the first one installed is pruned.
+- Destination D1 rules apply to `SKILL.md` for every harness. For `codex`,
+  a Skill whose installed `SKILL.md` has `disable-model-invocation: true`
+  gets `agents/openai.yaml` with `policy.allow_implicit_invocation: false`;
+  a Destination rule that sets the key decides, and one that strips it
+  keeps the accepted Skill's value. A Skill that ships its own
+  `agents/openai.yaml` and is manual-only is refused rather than merged.
+  An implicit Skill whose installed description exceeds 8,000 characters
+  gets a warning.
+- An instruction file is `<!-- Managed by skill-curator -->`, then each
+  Fragment in declared order, each preceded by a blank line and given a
+  final line break when it lacks one; Fragments are otherwise copied byte
+  for byte.
+- `install` exits with status 1 when any location still needs attention,
+  after processing every other location; `--dry-run` writes nothing, not
+  even the state.
+
+Open proposal, not decided: when Destination directories are synced between
+machines but the machine-local state is not (for example `~/.claude` kept in
+a dotfiles repository and pulled on a second machine), every synced copy is
+unmanaged there and `install` refuses it, even with `--force`. Today the
+recovery is to delete those copies (they are identical to what `install`
+writes) and run `install` again. A later slice could let `install` adopt an
+unmanaged location whose content is identical to what it would write, behind
+an explicit flag.
