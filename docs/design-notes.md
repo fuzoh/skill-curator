@@ -632,7 +632,12 @@ Implemented in
   a symbolic link, a special file, or a name that is not UTF-8 cannot be
   hashed, so no command records it as it is: it needs attention whatever
   the mode, and only `materialize --reset` (Copy and Adapt) or a repair by
-  hand is suggested, never `--accept`. **Sources**: each pinned upstream Skill (each Composition input)
+  hand is suggested, never `--accept`. `--reset` is never named for a Skill
+  whose declared upstream Skill differs from the pinned one: it refuses to
+  rebuild it and names `update`, which refuses to overwrite manual edits.
+  Restoring `skills/<name>/` from the Collection's Git history (or
+  `--accept`, for manual edits) is named instead, by `status` and by
+  `update` alike. **Sources**: each pinned upstream Skill (each Composition input)
   against the candidate Revision of the Source cache: not fetched, no newer
   Revision, a fetched Revision that leaves it unchanged, changes it, or no
   longer contains it. **Destinations**: the plan of `install --dry-run`:

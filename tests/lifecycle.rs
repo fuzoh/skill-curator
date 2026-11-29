@@ -1149,6 +1149,106 @@ fn status_names_commands_that_work_for_unusable_skills_and_follows_a_moved_sourc
 }
 
 #[test]
+fn status_and_update_name_no_reset_once_the_declared_upstream_skill_changed() -> TestResult {
+    let fixture = Fixture::installed()?;
+    // The Copy now declares another upstream Skill, which `--reset` refuses
+    // to rebuild: it names `update`, and `update` refuses to overwrite
+    // the manual edits.
+    let manifest = fixture.read_collection("manifest.toml")?;
+    let declared = "mode = \"copy\"\nsource = \"starter\"\nupstream_path = \"examples/starter-source/skills/commit-message\"";
+    assert!(manifest.contains(declared), "{manifest}");
+    fs::write(
+        fixture.collection().join("manifest.toml"),
+        manifest.replacen(
+            declared,
+            "mode = \"copy\"\nsource = \"starter\"\nupstream_path = \"examples/starter-source/skills/code-review\"",
+            1,
+        ),
+    )?;
+    let skill_md = fixture.collection().join("skills/commit-message/SKILL.md");
+    let accepted = fs::read_to_string(&skill_md)?;
+
+    // Unusable: only a repair by hand or the Collection's history helps.
+    let link = fixture.collection().join("skills/commit-message/link.md");
+    std::os::unix::fs::symlink("/etc/passwd", &link)?;
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(FAILURE), "{out}");
+    assert_line_with(
+        &out,
+        "  commit-message: skills/commit-message/ cannot be used as it is (",
+        &["repair it by hand, or restore it from the Collection's Git history"],
+    );
+    assert!(!out.contains("--reset commit-message"), "{out}");
+    // `--reset` would refuse it, naming `update`.
+    let reset = fixture
+        .run(&["materialize", "--reset", "commit-message"])
+        .code(FAILURE);
+    assert_line(
+        &stdout(&reset),
+        "commit-message: the declared upstream Skill (Source or upstream path) differs from the one pinned in lock.toml; run `skill-curator update`",
+    );
+    fs::remove_file(&link)?;
+
+    // Manual edits: `--accept`, or the Collection's history, then `update`.
+    append(&skill_md, "Edited by hand.\n")?;
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(FAILURE), "{out}");
+    assert_line_with(
+        &out,
+        "  commit-message: manual edits in skills/commit-message/",
+        &[
+            "`skill-curator materialize --accept commit-message` to keep them",
+            "restore skills/commit-message/ from the Collection's Git history to discard them",
+        ],
+    );
+    assert_line_with(
+        &out,
+        "  commit-message: inputs changed since it was accepted: the declared upstream Skill (Source or upstream path)",
+        &["run `skill-curator update` to apply them"],
+    );
+    assert!(!out.contains("--reset commit-message"), "{out}");
+    let blocked = fixture.update("").code(FAILURE);
+    let printed = stdout(&blocked);
+    assert_line_with(
+        &printed,
+        "commit-message: skills/commit-message/: ",
+        &[
+            "`skill-curator materialize --accept commit-message` to keep the manual edits",
+            "restore skills/commit-message/ from the Collection's Git history to discard them, then update again",
+        ],
+    );
+    assert!(!printed.contains("--reset commit-message"), "{printed}");
+
+    // Discarding the edits, as restoring them from the Collection's
+    // history does, leaves only the change `update` applies.
+    fs::write(&skill_md, &accepted)?;
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        !out.lines()
+            .any(|line| line.starts_with("  commit-message: manual edits")),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("1 change to apply, 0 items needing attention\n"),
+        "{out}"
+    );
+    fixture.update("y\n").success();
+    let provenance = fixture.locked("commit-message")?.provenance;
+    assert_eq!(
+        provenance
+            .iter()
+            .map(|entry| entry.upstream_path.as_str())
+            .collect::<Vec<_>>(),
+        ["examples/starter-source/skills/code-review"]
+    );
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert_line(&out, "  commit-message: clean");
+    Ok(())
+}
+
+#[test]
 fn the_starter_collection_validates_and_redistributes_no_third_party_skill() -> TestResult {
     // Loaded in place, read-only: the Manifest and every file it names are
     // valid.

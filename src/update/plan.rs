@@ -12,6 +12,7 @@ use crate::collection::manifest::{CompositionSkill, FileRules, FrontmatterRules,
 use crate::collection::{Collection, CollectionError, Entry as DirEntry, LOCK_FILE, SKILLS_DIR};
 use crate::diff::{TreeDiff, escape_controls};
 use crate::hash::Digest;
+use crate::materialize::{identity_change, resettable};
 use crate::rewrite::{InputRevisions, Inputs, Job};
 use crate::safety::{Name, RelativePath};
 use crate::source::{SourceCache, SourceError};
@@ -438,7 +439,7 @@ impl Planner<'_> {
                 return Ok(Classified::new(Status::Unchanged, detail, None));
             }
             if let Some(reason) = self.output_drift(name, locked) {
-                notes.push(drift_hint(name, skill, &reason));
+                notes.push(drift_hint(name, skill, locked, &reason));
                 return Ok(Classified::new(
                     Status::Blocked,
                     format!("manual edits in {SKILLS_DIR}/{name}/ are not accepted"),
@@ -912,8 +913,12 @@ fn filtered(upstream: &SkillTree, rules: Option<&FileRules>) -> Result<SkillTree
     Ok(upstream.filtered(&FileFilter::new(&rules)?)?)
 }
 
-fn drift_hint(name: &Name, skill: &Skill, reason: &str) -> String {
-    let discard = if matches!(skill, Skill::Copy(_) | Skill::Adapt(_)) {
+/// How to resolve manual edits that block `update`. `materialize --reset`
+/// rebuilds only a Copy or Adapt Skill whose declared upstream Skill is
+/// still the pinned one: it refuses another upstream Skill and names
+/// `update`, which this note answers.
+fn drift_hint(name: &Name, skill: &Skill, locked: &LockedSkill, reason: &str) -> String {
+    let discard = if resettable(skill) && identity_change(skill, &locked.provenance).is_none() {
         format!("`skill-curator materialize --reset {name}` to discard them")
     } else {
         format!("restore {SKILLS_DIR}/{name}/ from the Collection's Git history to discard them")

@@ -130,7 +130,9 @@ pub enum SkillDrift {
     ManualEdits {
         /// What differs.
         reason: String,
-        /// Whether `materialize --reset` can discard the edits.
+        /// Whether `materialize --reset` can discard the edits: a Copy or
+        /// Adapt Skill whose declared upstream Skill is still the pinned
+        /// one.
         resettable: bool,
     },
     /// Output drift of a local Skill: edited since it was last recorded.
@@ -140,7 +142,8 @@ pub enum SkillDrift {
     Unusable {
         /// What is wrong.
         reason: String,
-        /// Whether `materialize --reset` can rebuild it.
+        /// Whether `materialize --reset` can rebuild it: a Copy or Adapt
+        /// Skill whose declared upstream Skill is still the pinned one.
         resettable: bool,
     },
     /// A Skill turned local while `lock.toml` still records the upstream
@@ -559,7 +562,7 @@ fn skill_drift(collection: &Collection, name: &Name, skill: &Skill) -> Vec<Skill
     let Some(locked) = collection.lock().skills.get(name) else {
         return vec![match skill {
             // `materialize` records a local Skill only when it can hash it.
-            Skill::Local(_) => match output_digest(collection, name, skill) {
+            Skill::Local(_) => match output_digest(collection, name, false) {
                 Ok(_) => SkillDrift::NotRecorded,
                 Err(drift) => drift,
             },
@@ -584,18 +587,25 @@ fn skill_drift(collection: &Collection, name: &Name, skill: &Skill) -> Vec<Skill
     drifts
 }
 
+/// Whether `materialize --reset` rebuilds `skill` from its pinned Revision:
+/// a Copy or Adapt Skill whose declared upstream Skill is still the pinned
+/// one. `--reset` refuses another upstream Skill, which only `update`
+/// accepts, and `update` refuses to overwrite manual edits: naming
+/// `--reset` there would send the user around in a loop.
+fn reset_rebuilds(skill: &Skill, locked: &LockedSkill) -> bool {
+    resettable(skill) && identity_change(skill, &locked.provenance).is_none()
+}
+
 /// The digest of `skills/<name>/`, or the drift to report when it cannot
 /// be hashed. A missing directory, a symbolic link, a special file, or a
 /// name that is not UTF-8 make it unusable: no command records it as it is.
+/// `resettable` tells whether `materialize --reset` can rebuild it.
 fn output_digest(
     collection: &Collection,
     name: &Name,
-    skill: &Skill,
+    resettable: bool,
 ) -> Result<Digest, SkillDrift> {
-    let unusable = |reason: String| SkillDrift::Unusable {
-        reason,
-        resettable: resettable(skill),
-    };
+    let unusable = |reason: String| SkillDrift::Unusable { reason, resettable };
     match collection.output_digest(name) {
         Ok(digest) => Ok(digest),
         Err(CollectionError::Hash(HashError::Io { source, .. }))
@@ -620,12 +630,13 @@ fn output_drift(
     skill: &Skill,
     locked: &LockedSkill,
 ) -> Option<SkillDrift> {
-    match output_digest(collection, name, skill) {
+    let resettable = reset_rebuilds(skill, locked);
+    match output_digest(collection, name, resettable) {
         Ok(digest) if digest == locked.output_hash => None,
         Ok(_) if matches!(skill, Skill::Local(_)) => Some(SkillDrift::LocalEdits),
         Ok(_) => Some(SkillDrift::ManualEdits {
             reason: format!("its files differ from the accepted output recorded in {LOCK_FILE}"),
-            resettable: resettable(skill),
+            resettable,
         }),
         Err(drift) => Some(drift),
     }
@@ -691,7 +702,7 @@ fn input_drift(
             // upstream Skill is accepted afresh by `update` instead.
             None if !identity => {
                 return Some(SkillDrift::RulesNotRecorded {
-                    resettable: resettable(skill),
+                    resettable: reset_rebuilds(skill, locked),
                 });
             }
             None => {}
