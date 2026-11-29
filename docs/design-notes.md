@@ -518,3 +518,76 @@ recovery is to delete those copies (they are identical to what `install`
 writes) and run `install` again. A later slice could let `install` adopt an
 unmanaged location whose content is identical to what it would write, behind
 an explicit flag.
+
+### Check, update, and review
+
+Implemented in
+[check, update, and interactive review flow for Copy, Adapt, and Composition](https://github.com/fuzoh/skill-curator/issues/34);
+`src/update.rs` and `src/update/` are the reference. Choices made there:
+
+- `check` and `update` select every upstream Skill, or those matching
+  `--source` and `--skill` (each repeatable; a Skill must match every kind
+  given). An undeclared Source or Skill, or a local Skill named with
+  `--skill`, is an error. Each selected Source is fetched once.
+  `update --dry-run` is `check`. Neither writes to the Collection; only the
+  Source cache changes.
+- Each Skill is classified by comparing `det(R_old)` (the pinned Revision
+  under the rules recorded in `applied`, else the current rules),
+  `accepted_local`, and `det(R_new)` (the candidate Revision under the
+  current rules; for a Composition, each input after its D2 rules):
+  - `unchanged`: the pinned upstream Skills are the declared ones, at their
+    candidate Revisions, and `inputs_hash` matches. A no-op is also shown
+    as `unchanged`: `det(R_old) == det(R_new)` with the same written intent
+    (for a Composition, every input view and the D1 rules unchanged), or a
+    deterministic Skill already equal to `det(R_new)`. Only the pinned
+    Revisions advance, without an agent.
+  - `deterministic-only`: a Copy Skill or an Adapt Skill without written
+    intent whose accepted Skill is exactly `det(R_old)`, or that was never
+    accepted. It is replaced with `det(R_new)`.
+  - `needs-agent`: an Adapt Skill with written intent or a Composition with
+    a change, a never-accepted agent-assisted Skill, and a deterministic
+    Skill whose accepted state holds accepted manual edits (they are
+    carried over by an agent rather than overwritten).
+  - `missing/moved`: an `upstream_path` is not a Skill at the candidate
+    Revision; the nearby Skill directories are listed and nothing is chosen.
+  - `blocked`: output drift (manual edits not accepted into `lock.toml`,
+    with the `materialize --accept` or `--reset` hint), or a `skills/<name>/`
+    that exists without a `lock.toml` entry. `failed`: a Source or Revision
+    cannot be read. `check` exits `1` when any Skill is in these three.
+- When the pinned Revision of an Adaptation or a retained Composition
+  input cannot be read (an upstream history rewrite, or a Source that
+  cannot be reached for it), its view is left out with a
+  `warning: two-way comparison` note, and the rewrite compares
+  `accepted_local` with `det(R_new)` and the written intent.
+- `update` prints the summary table and its notes (license warnings for
+  every extracted upstream Skill, two-way warnings, errors), then applies
+  deterministic updates and no-op bumps as one batch after a preview (one
+  line per Skill and changed file; `diff` shows the full diffs) and a
+  `yes`/`no` confirmation. Agent-assisted Skills follow, one at a time:
+  the agent handoff runs, the diff from `accepted_local` is shown, and the
+  user answers `accept`, `reject`, `re-run` (extra guidance read until an
+  empty line, accumulated over re-runs in `BRIEF.md`), `edit`, `skip`, or
+  `quit`. A failed rewrite offers `re-run`, `skip`, or `quit`. `quit` or
+  the end of input stops the session: the remaining Skills are reported as
+  not reached and `update` exits `1`.
+- `edit` writes the proposal into the `output/` directory of a new staging
+  directory and opens its `SKILL.md` in `$VISUAL`, else `$EDITOR` (a
+  program and optional arguments split on spaces, no shell); the result is
+  validated, D1-enforced, and diffed again. A failed edit keeps the
+  previous proposal.
+- Persistence is per Skill, at acceptance: `skills/<name>/` must still
+  hash to the accepted output the plan started from (or still be absent),
+  else the Skill fails as changed and nothing is overwritten. The new
+  directory is staged inside `skills/` and swapped in, then `lock.toml` is
+  written; when it cannot be, the previous directory is put back. Then
+  `ATTRIBUTION.md` is regenerated when the provenance changed. A bump
+  writes only `lock.toml` and `ATTRIBUTION.md`. Rejected, skipped, and
+  unreached Skills keep their files and `lock.toml` entry; no pending state
+  is recorded.
+- Ctrl-C during `update` ends the process with exit code `130`, but only
+  between two persisted Skills: the handler waits for the Skill being
+  written. This needs a signal handler, so `update` depends on the
+  [`ctrlc`](https://crates.io/crates/ctrlc) crate (MIT or Apache-2.0),
+  since `unsafe_code = "forbid"` rules out installing one directly. A staging
+  directory of an interrupted rewrite may be left in the cache's
+  `rewrite/` directory.
