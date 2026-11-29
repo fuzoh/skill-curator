@@ -1824,3 +1824,158 @@ fn an_input_removed_from_a_composition_needs_an_agent_and_loses_its_attribution(
     fixture.assert_no_leftovers()?;
     Ok(())
 }
+
+impl Fixture {
+    /// Directory of the programs the binary finds first on `PATH`.
+    fn bin(&self) -> PathBuf {
+        self.dir.path().join("bin")
+    }
+
+    /// Writes the executable `bin/<name>`.
+    fn write_program(&self, name: &str, script: &str) -> TestResult {
+        fs::create_dir_all(self.bin())?;
+        let path = self.bin().join(name);
+        fs::write(&path, script)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    /// Runs `skill-curator update --agent pi` on `voiced`, with `bin/` first
+    /// on `PATH` and `bin/editor` as `VISUAL`, answering with `answers`. The
+    /// binary leads a process group of its own, as a shell runs a command
+    /// in the foreground, so that a program it starts can send Ctrl-C to
+    /// the whole group, as the terminal does, without reaching the tests.
+    fn update_in_own_process_group(&self, answers: &str) -> Result<Output, Box<dyn Error>> {
+        use std::io::Write as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let mut path = OsString::from(self.bin());
+        if let Some(inherited) = std::env::var_os("PATH") {
+            path.push(":");
+            path.push(inherited);
+        }
+        let mut child = Command::new(assert_cmd::cargo::cargo_bin!("skill-curator"))
+            .env_clear()
+            .env("PATH", path)
+            .env("VISUAL", self.bin().join("editor"))
+            .envs(self.env())
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .current_dir(self.collection())
+            .args(["update", "--agent", "pi", "--skill", "voiced"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("no stdin")?
+            .write_all(answers.as_bytes())?;
+        let id = child.id();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(child.wait_with_output());
+        });
+        match receiver.recv_timeout(Duration::from_secs(60)) {
+            Ok(output) => Ok(output?),
+            Err(_) => {
+                Command::new("kill")
+                    .args(["-KILL", &format!("-{id}")])
+                    .status()?;
+                Err("update did not finish".into())
+            }
+        }
+    }
+
+    /// Staging directories of the binary's rewrites still present.
+    fn binary_staging_leftovers(&self) -> Result<usize, Box<dyn Error>> {
+        let root = self.cache_home().join("skill-curator").join("rewrite");
+        if !root.exists() {
+            return Ok(0);
+        }
+        Ok(fs::read_dir(root)?.count())
+    }
+}
+
+/// Sends Ctrl-C to the whole process group, as the terminal does when the
+/// user types it, and records it in `RECORD/<name>` when the program
+/// handles it without exiting.
+fn ctrl_c_to_the_group(name: &str, handled: bool) -> String {
+    let trap = if handled {
+        format!("trap 'echo handled >> \"RECORD/{name}\"' INT\n")
+    } else {
+        String::new()
+    };
+    // The pause lets `skill-curator` receive the signal while the program
+    // still runs.
+    format!("{trap}kill -INT 0\nsleep 1\n")
+}
+
+#[test]
+fn ctrl_c_typed_in_the_agent_or_the_editor_is_left_to_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    let record = fixture.record().display().to_string();
+    fixture.write_program(
+        "pi",
+        &AGENT_SCRIPT
+            .replacen(
+                "set -e\n",
+                &format!("set -e\n{}", ctrl_c_to_the_group("agent", true)),
+                1,
+            )
+            .replace("RECORD", &record),
+    )?;
+    fixture.write_program(
+        "editor",
+        &format!(
+            "#!/bin/sh\n{}printf 'Edited by hand.\\n' >> \"$1\"\n",
+            ctrl_c_to_the_group("editor", true).replace("RECORD", &record)
+        ),
+    )?;
+    let head = fixture.change_alpha()?;
+    let output = fixture.update_in_own_process_group("e\na\n")?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{:?}\n{printed}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Both programs got Ctrl-C, kept running, and the review went on.
+    assert_eq!(fixture.recorded("agent")?, "handled\n");
+    assert_eq!(fixture.recorded("editor")?, "handled\n");
+    assert!(
+        printed.contains("Editing the proposed Skill `voiced`"),
+        "{printed}"
+    );
+    assert!(printed.contains("voiced: accepted"), "{printed}");
+    assert!(
+        fixture
+            .read_skill("voiced")?
+            .ends_with("Agent line.\nEdited by hand.\n")
+    );
+    assert_eq!(fixture.pinned("voiced")?, [("-".to_owned(), head)]);
+    assert_eq!(fixture.binary_staging_leftovers()?, 0);
+    Ok(())
+}
+
+#[test]
+fn ctrl_c_that_ends_the_agent_ends_update_without_changing_the_skill() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_program(
+        "pi",
+        &format!("#!/bin/sh\n{}", ctrl_c_to_the_group("agent", false)),
+    )?;
+    fixture.change_alpha()?;
+    let before = fixture.snapshot()?;
+    let output = fixture.update_in_own_process_group("a\n")?;
+    assert_eq!(
+        output.status.code(),
+        Some(update::INTERRUPTED),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fixture.snapshot()?, before);
+    Ok(())
+}

@@ -856,6 +856,25 @@ fn non_zero_runner_exit_status_is_reported_and_cleaned_up() -> TestResult {
 }
 
 #[test]
+fn an_agent_ended_by_ctrl_c_interrupts_the_rewrite_and_is_cleaned_up() -> TestResult {
+    let mock = Mock::new()?;
+    let script = mock.script(
+        "pi",
+        "printf 'Half done.\\n' >> output/SKILL.md\nkill -INT $$",
+    )?;
+    let err = run_script(Agent::Pi, &script, adaptation_job(true)?).map(|_| ());
+    let Err(err @ RewriteError::Interrupted { .. }) = err else {
+        return Err(format!("unexpected outcome: {err:?}").into());
+    };
+    let message = err.to_string();
+    assert!(message.starts_with("Ctrl-C ended `"), "{message}");
+    assert!(message.ends_with("`; nothing was accepted"), "{message}");
+    let staging = PathBuf::from(mock.recorded("cwd")?.trim());
+    assert!(!staging.exists(), "the staging directory is removed");
+    Ok(())
+}
+
+#[test]
 fn a_missing_agent_binary_is_reported() -> TestResult {
     let missing = TempDir::new()?;
     let program = missing.path().join("claude");

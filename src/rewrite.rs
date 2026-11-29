@@ -30,6 +30,7 @@
 
 mod brief;
 mod editor;
+mod foreground;
 mod output;
 mod runner;
 mod staging;
@@ -47,6 +48,7 @@ use crate::diff::TreeDiff;
 use crate::safety::Name;
 
 pub use editor::Editor;
+pub use foreground::running as program_running;
 pub use output::OutputError;
 pub use runner::{AGENT_PROMPT, Agent, Runner};
 pub use staging::{
@@ -172,6 +174,12 @@ pub enum RewriteError {
         /// How it exited.
         status: ExitStatus,
     },
+    /// Ctrl-C ended the agent or the user's editor: the user stops the
+    /// rewrite, and `update` with it.
+    Interrupted {
+        /// Program that was ended.
+        program: OsString,
+    },
     /// The user stopped a manual rewrite instead of confirming it.
     Aborted,
     /// The terminal could not be read or written.
@@ -211,6 +219,11 @@ impl fmt::Display for RewriteError {
             Self::EditorFailed { status } => {
                 write!(f, "the editor failed ({status}); the edits were discarded")
             }
+            Self::Interrupted { program } => write!(
+                f,
+                "Ctrl-C ended `{}`; nothing was accepted",
+                program.to_string_lossy()
+            ),
             Self::Aborted => f.write_str("the rewrite was stopped; nothing was accepted"),
             Self::Terminal(err) => write!(f, "cannot use the terminal: {err}"),
             Self::Output(err) => {
@@ -229,7 +242,10 @@ impl std::error::Error for RewriteError {
             Self::Terminal(err) => Some(err),
             Self::View(err) => Some(err),
             Self::Output(err) => Some(err),
-            Self::AgentFailed { .. } | Self::EditorFailed { .. } | Self::Aborted => None,
+            Self::AgentFailed { .. }
+            | Self::EditorFailed { .. }
+            | Self::Interrupted { .. }
+            | Self::Aborted => None,
         }
     }
 }

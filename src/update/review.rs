@@ -35,12 +35,21 @@ impl Gate {
     /// free. Skills accepted before stay accepted; the one under review is
     /// left untouched. Can be installed once per process.
     ///
+    /// While the agent or the user's editor runs, Ctrl-C belongs to it (see
+    /// [`rewrite::program_running`]): it reaches the program too, which may
+    /// use it without exiting. When it ends the program, the review returns
+    /// [`UpdateError::Interrupted`] instead.
+    ///
     /// # Errors
     ///
     /// Returns the error of [`ctrlc::set_handler`].
     pub fn exit_on_interrupt(&self) -> Result<(), ctrlc::Error> {
         let gate = self.clone();
-        ctrlc::set_handler(move || gate.hold(|| std::process::exit(INTERRUPTED)))
+        ctrlc::set_handler(move || {
+            if !rewrite::program_running() {
+                gate.hold(|| std::process::exit(INTERRUPTED));
+            }
+        })
     }
 }
 
@@ -210,8 +219,10 @@ struct BatchUpdate {
 ///
 /// # Errors
 ///
-/// Returns [`UpdateError::Terminal`] when the terminal cannot be used.
-/// Failures to persist one Skill are reported as [`Outcome::Failed`].
+/// Returns [`UpdateError::Terminal`] when the terminal cannot be used, and
+/// [`UpdateError::Interrupted`] when Ctrl-C ends the agent or the user's
+/// editor; Skills accepted before stay accepted. Failures to persist one
+/// Skill are reported as [`Outcome::Failed`].
 pub fn update(
     collection: &Collection,
     plan: Plan,
@@ -489,6 +500,9 @@ impl Session<'_> {
                     &mut *self.terminal_out,
                 ) {
                     Ok(current) => current,
+                    Err(RewriteError::Interrupted { .. }) => {
+                        return Err(UpdateError::Interrupted);
+                    }
                     Err(err) => {
                         say(
                             self,
@@ -562,6 +576,9 @@ impl Session<'_> {
                             Ok(edited) => {
                                 proposal = Some(edited);
                                 break;
+                            }
+                            Err(RewriteError::Interrupted { .. }) => {
+                                return Err(UpdateError::Interrupted);
                             }
                             Err(err) => say(
                                 self,

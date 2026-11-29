@@ -602,3 +602,11 @@ Implemented in
   since `unsafe_code = "forbid"` rules out installing one directly. A staging
   directory of an interrupted rewrite may be left in the cache's
   `rewrite/` directory.
+- While the agent or the user's editor runs, Ctrl-C belongs to it, as Git
+  does around the editor: it shares the terminal's process group, so a
+  Ctrl-C typed in it reaches `update` too, and agents and editors use
+  Ctrl-C without exiting (to cancel input or leave a mode). `update`
+  ignores Ctrl-C then and lets the program decide. When the program is
+  ended by that Ctrl-C, `update` ends with exit code `130` too, leaving
+  the Skill under review untouched; a program that exits with a failure
+  status instead leads to the usual re-run, skip, or quit prompt.

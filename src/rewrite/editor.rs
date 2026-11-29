@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
 
-use super::RewriteError;
+use super::{RewriteError, foreground};
 
 /// The user's text editor: a program, looked up on `PATH` unless it is a
 /// path, and the arguments given before the file to edit.
@@ -63,16 +63,21 @@ impl Editor {
             program: self.program.clone(),
             source,
         })?;
-        let status = Command::new(&self.program)
-            .args(&self.args)
-            .arg(file)
-            .current_dir(dir)
-            .status()
-            .map_err(|source| RewriteError::EditorSpawn {
+        let status = foreground::status(
+            Command::new(&self.program)
+                .args(&self.args)
+                .arg(file)
+                .current_dir(dir),
+        )
+        .map_err(|source| RewriteError::EditorSpawn {
+            program: self.program.clone(),
+            source,
+        })?;
+        if foreground::ended_by_ctrl_c(status) {
+            Err(RewriteError::Interrupted {
                 program: self.program.clone(),
-                source,
-            })?;
-        if status.success() {
+            })
+        } else if status.success() {
             Ok(())
         } else {
             Err(RewriteError::EditorFailed { status })
@@ -121,5 +126,10 @@ mod tests {
         Editor::new("true", Vec::<OsString>::new())
             .open(&file, dir.path())
             .unwrap();
+        // Ended by Ctrl-C: the user stops, which is not a failed edit.
+        assert!(matches!(
+            Editor::new("sh", ["-c", "kill -INT $$", "editor"]).open(&file, dir.path()),
+            Err(RewriteError::Interrupted { program }) if program == "sh"
+        ));
     }
 }

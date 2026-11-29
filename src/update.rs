@@ -101,6 +101,10 @@ pub enum UpdateError {
     Attribution(CollectionError),
     /// The terminal could not be read or written.
     Terminal(io::Error),
+    /// Ctrl-C ended the agent or the user's editor during a review: the
+    /// update ends there. Skills accepted before stay accepted; the others
+    /// are left at their pinned Revision.
+    Interrupted,
 }
 
 impl fmt::Display for UpdateError {
@@ -127,6 +131,9 @@ impl fmt::Display for UpdateError {
                 "the Skill was accepted into {LOCK_FILE}, but ATTRIBUTION.md could not be regenerated: {err}"
             ),
             Self::Terminal(err) => write!(f, "cannot use the terminal: {err}"),
+            Self::Interrupted => f.write_str(
+                "interrupted by Ctrl-C; the Skills not accepted yet were left at their pinned Revision",
+            ),
         }
     }
 }
@@ -140,7 +147,8 @@ impl std::error::Error for UpdateError {
             Self::UnknownSource { .. }
             | Self::UnknownSkill { .. }
             | Self::LocalSkill { .. }
-            | Self::Changed { .. } => None,
+            | Self::Changed { .. }
+            | Self::Interrupted => None,
         }
     }
 }

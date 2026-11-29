@@ -27,7 +27,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use super::staging::{BRIEF_FILE, OUTPUT_DIR};
-use super::{RewriteError, Staging};
+use super::{RewriteError, Staging, foreground};
 
 /// First message given to `pi` and `claude`, started in the staging
 /// directory.
@@ -121,6 +121,7 @@ impl Runner {
     ///
     /// Returns [`RewriteError::Spawn`] when the agent cannot be started,
     /// [`RewriteError::AgentFailed`] when it exits with a failure status,
+    /// [`RewriteError::Interrupted`] when Ctrl-C ends it,
     /// [`RewriteError::Aborted`] when the user stops a manual rewrite or
     /// closes its input, and [`RewriteError::Terminal`] when the terminal
     /// cannot be used.
@@ -142,16 +143,21 @@ impl Runner {
         )
         .and_then(|()| terminal_out.flush())
         .map_err(RewriteError::Terminal)?;
-        let status = Command::new(&self.program)
-            .args(self.arguments(staging.path()))
-            .current_dir(staging.path())
-            .status()
-            .map_err(|source| RewriteError::Spawn {
-                agent: self.agent,
+        let status = foreground::status(
+            Command::new(&self.program)
+                .args(self.arguments(staging.path()))
+                .current_dir(staging.path()),
+        )
+        .map_err(|source| RewriteError::Spawn {
+            agent: self.agent,
+            program: self.program.clone(),
+            source,
+        })?;
+        if foreground::ended_by_ctrl_c(status) {
+            Err(RewriteError::Interrupted {
                 program: self.program.clone(),
-                source,
-            })?;
-        if status.success() {
+            })
+        } else if status.success() {
             Ok(())
         } else {
             Err(RewriteError::AgentFailed {

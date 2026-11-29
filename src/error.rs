@@ -58,9 +58,12 @@ impl Error {
     /// Exit codes: `0` success, `1` command failure, Skills left needing
     /// attention, or `update` stopped by the user, `2` usage error reported
     /// by the argument parser, and `130` ([`crate::update::INTERRUPTED`]) when Ctrl-C ends
-    /// `update`.
+    /// `update`, directly or by ending its agent or editor.
     pub fn exit_code(&self) -> ExitCode {
         match self {
+            Self::Update(UpdateError::Interrupted) => {
+                u8::try_from(crate::update::INTERRUPTED).map_or(ExitCode::FAILURE, ExitCode::from)
+            }
             Self::NotImplemented { .. }
             | Self::Environment { .. }
             | Self::Collection(_)
@@ -180,5 +183,15 @@ mod tests {
             "2 paths in Destinations need attention; they were left untouched"
         );
         assert_eq!(err.exit_code(), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn an_update_interrupted_by_ctrl_c_exits_like_ctrl_c() {
+        let err = Error::Update(UpdateError::Interrupted);
+        assert_eq!(err.exit_code(), ExitCode::from(130));
+        assert_eq!(
+            Error::Update(UpdateError::Terminal(std::io::Error::other("closed"))).exit_code(),
+            ExitCode::FAILURE
+        );
     }
 }
