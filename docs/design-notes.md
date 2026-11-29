@@ -624,10 +624,15 @@ Implemented in
 - The overview has three sections. **Collection**: per Skill, output drift
   (`skills/<name>/` differs from the accepted output in `lock.toml`; for a
   local Skill, edits not recorded yet), input drift (the inputs changed
-  since acceptance: the declared upstream Skill, the written intent, the
-  D1 or D2 rules, or the D2 rules of a Composition input), Skills not
-  accepted or recorded yet, and a `skills/<name>/` without a `lock.toml`
-  entry. **Sources**: each pinned upstream Skill (each Composition input)
+  since acceptance: the declared upstream Skill, the URL of its Source, the
+  written intent, the D1 or D2 rules, or the D2 rules of a Composition
+  input), Skills not accepted or recorded yet, a Skill turned local while
+  `lock.toml` still records its upstream provenance, and a `skills/<name>/`
+  without a `lock.toml` entry. A `skills/<name>/` that is missing or holds
+  a symbolic link, a special file, or a name that is not UTF-8 cannot be
+  hashed, so no command records it as it is: it needs attention whatever
+  the mode, and only `materialize --reset` (Copy and Adapt) or a repair by
+  hand is suggested, never `--accept`. **Sources**: each pinned upstream Skill (each Composition input)
   against the candidate Revision of the Source cache: not fetched, no newer
   Revision, a fetched Revision that leaves it unchanged, changes it, or no
   longer contains it. **Destinations**: the plan of `install --dry-run`:
@@ -635,13 +640,22 @@ Implemented in
   managed by `skill-curator`.
 - Each finding names the command that resolves it. A finding is either a
   change to apply (`update`, `materialize`, or `install` applies it) or an
-  item needing attention (manual edits, missing directories, an upstream
-  Skill gone from a fetched Revision, a failure). `status` exits `1` only
+  item needing attention (manual edits, missing or unhashable directories,
+  inputs `lock.toml` does not record the rules of, an upstream Skill gone
+  from a fetched Revision, a failure). Input drift names `update` when it
+  needs another upstream Skill, a moved Source, or an agent rewrite
+  (written intent, D2 rules of an agent-assisted Skill or of a Composition
+  input), and `materialize` otherwise. `status` exits `1` only
   when an item needs attention, like `check` and `install`; pending changes
   alone exit `0`.
-- The cached state is read from the candidate ref the last fetch left,
+- The cached state is read from the candidate ref the last fetch left in
+  the cache of the Source as declared now (the cache `check` fetches into),
   without pinning anything; whether a pinned Revision differs is decided by
-  comparing the Git tree of the upstream path at both Revisions.
+  comparing the Git tree of the upstream path at both Revisions, the pinned
+  one being read from the cache of the URL it was fetched from when the
+  Source has moved. Only a missing object (`git rev-parse --verify
+  --quiet` exiting `1`) counts as absent; a cache that is not a usable
+  repository is reported as unreadable, never as not fetched.
 - Starter Collection: `examples/starter-collection/` holds one Skill per
   mode (Copy, Adapt with a preset and D1 rules, Composition with a written
   intent, local) and Fragments for two Destinations. Its only Source is
