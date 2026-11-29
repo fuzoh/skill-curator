@@ -366,12 +366,20 @@ Choices made there:
   written intent text, the D1 rule sets, and optional extra guidance for a
   re-run. Building it from the Collection and the Source cache is left to
   `update`.
+- Each Composition input is retained (old Revision when reachable, new
+  Revision), added (new Revision only: added to the Composition since the
+  Skill was accepted, or any input of a Composition never accepted), or
+  removed (old Revision when reachable, no new one: still in the accepted
+  Skill but no longer declared). An added input is never reported as an
+  unreachable old Revision; a removed input has no `inputs/` view, its diff
+  shows every file it had as removed, and `BRIEF.md` asks the agent to drop
+  what it contributed.
 - The staging directory is a fresh `skill-curator-rewrite-*` directory in
   the system temporary directory, removed when the rewrite ends, whatever
   the outcome. It holds `BRIEF.md`, `base/`, `upstream/` (Adaptation),
-  `inputs/<input>/` (Composition), `diffs/<name>.diff` (`upstream.diff` for
-  an Adaptation, one per changed Composition input; written only when there
-  are changes), `current/`, and `output/`. Every view and `BRIEF.md` is
+  `inputs/<input>/` (Composition, one per declared input),
+  `diffs/<name>.diff` (`upstream.diff` for an Adaptation, one per changed
+  or removed Composition input; written only when there are changes), `current/`, and `output/`. Every view and `BRIEF.md` is
   read-only (`0444`, `0555` for executables and directories); removal makes
   directories writable again without following symbolic links. A staging
   directory replaced by a symbolic link is neither made writable nor read:

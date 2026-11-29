@@ -78,30 +78,40 @@ fn adaptation_job(base: bool) -> Result<Job, Box<dyn Error>> {
     })
 }
 
+/// A Composition of three inputs: `asker` changed upstream, `reviewer` did
+/// not, and the old Revision of `writer` is unreachable. A Composition never
+/// accepted has every input added instead.
 fn composition_job(current: bool) -> Result<Job, Box<dyn Error>> {
-    let inputs = BTreeMap::from([
+    let mut inputs = BTreeMap::from([
         (
             Name::new("asker")?,
-            InputRevisions {
+            InputRevisions::Retained {
                 old: Some(tree(&[("SKILL.md", BASE_SKILL_MD)])?),
                 new: tree(&[("SKILL.md", UPSTREAM_SKILL_MD)])?,
             },
         ),
         (
             Name::new("reviewer")?,
-            InputRevisions {
+            InputRevisions::Retained {
                 old: Some(tree(&[("SKILL.md", "---\nname: review\n---\nReview.\n")])?),
                 new: tree(&[("SKILL.md", "---\nname: review\n---\nReview.\n")])?,
             },
         ),
         (
             Name::new("writer")?,
-            InputRevisions {
+            InputRevisions::Retained {
                 old: None,
                 new: tree(&[("SKILL.md", "---\nname: write\n---\nWrite.\n")])?,
             },
         ),
     ]);
+    if !current {
+        for revisions in inputs.values_mut() {
+            if let InputRevisions::Retained { new, .. } = revisions {
+                *revisions = InputRevisions::Added { new: new.clone() };
+            }
+        }
+    }
     Ok(Job {
         skill: Name::new("paired")?,
         inputs: Inputs::Composition(inputs),
@@ -288,7 +298,10 @@ fn composition_staging_layout() -> TestResult {
     let root = staging.path();
 
     for (name, revisions) in &inputs {
-        assert_read_only_view(&root.join("inputs").join(name.as_str()), &revisions.new)?;
+        let InputRevisions::Retained { new, .. } = revisions else {
+            panic!("input {name} is not retained");
+        };
+        assert_read_only_view(&root.join("inputs").join(name.as_str()), new)?;
     }
     assert_eq!(mode(&root.join("inputs"))? & 0o222, 0);
     assert_read_only_view(&root.join("current"), &current)?;
@@ -332,8 +345,122 @@ fn first_composition_starts_with_an_empty_output() -> TestResult {
     let staging = Staging::create(composition_job(false)?)?;
     assert_eq!(fs::read_dir(staging.output_dir())?.count(), 0);
     assert!(!staging.path().join("current").exists());
+    assert!(!staging.path().join("diffs").exists());
+    for input in ["asker", "reviewer", "writer"] {
+        assert!(
+            staging.path().join("inputs").join(input).is_dir(),
+            "{input}"
+        );
+    }
     let brief = read(&staging.path().join("BRIEF.md"))?;
-    assert!(brief.contains("`output/` starts as empty"), "{brief}");
+    for expected in [
+        "`output/` starts as empty",
+        "a Composition of 3 upstream Skills (inputs `asker`, `reviewer`, `writer`)",
+        "### Input `asker`\n\nNothing to compare: the Skill has not been accepted before.\n",
+        "### Input `writer`\n\nNothing to compare: the Skill has not been accepted before.\n",
+    ] {
+        assert!(brief.contains(expected), "missing {expected:?} in\n{brief}");
+    }
+    // Every input is new, but there is no accepted Skill to add it to.
+    for unexpected in [
+        "New input",
+        "It is new to the Composition",
+        "no longer declares",
+    ] {
+        assert!(!brief.contains(unexpected), "{unexpected:?} in\n{brief}");
+    }
+    Ok(())
+}
+
+/// An accepted Composition that gained the input `writer` and lost the
+/// inputs `reviewer` (old Revision reachable) and `gone` (unreachable).
+#[test]
+fn composition_with_added_and_removed_inputs_staging_layout() -> TestResult {
+    let mut job = composition_job(true)?;
+    let Inputs::Composition(inputs) = &mut job.inputs else {
+        panic!("not a Composition");
+    };
+    let writer = tree(&[("SKILL.md", "---\nname: write\n---\nWrite.\n")])?;
+    inputs.insert(
+        Name::new("writer")?,
+        InputRevisions::Added {
+            new: writer.clone(),
+        },
+    );
+    inputs.insert(
+        Name::new("reviewer")?,
+        InputRevisions::Removed {
+            old: Some(tree(&[
+                ("SKILL.md", "---\nname: review\n---\nReview.\n"),
+                ("references/checklist.md", "Check.\n"),
+            ])?),
+        },
+    );
+    inputs.insert(Name::new("gone")?, InputRevisions::Removed { old: None });
+    let current = job.current.clone().ok_or("no current")?;
+    let staging = Staging::create(job)?;
+    let root = staging.path();
+
+    assert_read_only_view(&root.join("inputs/writer"), &writer)?;
+    assert!(root.join("inputs/asker").is_dir());
+    // A removed input has no view; `output/` still starts as the accepted
+    // Skill, which holds what the removed inputs contributed.
+    assert!(!root.join("inputs/reviewer").exists());
+    assert!(!root.join("inputs/gone").exists());
+    assert_eq!(SkillTree::read(&staging.output_dir())?, current);
+
+    // The removed input's diff shows every file it had as removed; a new
+    // input has no diff, as `inputs/writer/` holds all of it.
+    let diff = read(&root.join("diffs/reviewer.diff"))?;
+    for expected in [
+        "--- old/SKILL.md\n+++ /dev/null\n",
+        "--- old/references/checklist.md\n+++ /dev/null\n",
+        "-Check.\n",
+    ] {
+        assert!(diff.contains(expected), "missing {expected:?} in\n{diff}");
+    }
+    assert!(!root.join("diffs/writer.diff").exists());
+    assert!(!root.join("diffs/gone.diff").exists());
+    assert_eq!(mode(&root.join("diffs/reviewer.diff"))? & 0o222, 0);
+
+    let brief = read(&root.join("BRIEF.md"))?;
+    for expected in [
+        "a Composition of 2 upstream Skills (inputs `asker`, `writer`).\n",
+        "The Composition no longer declares the inputs `gone`, `reviewer`: drop what they contributed.\n",
+        "- `inputs/writer/`: input `writer` at the new Revision, after its file rules (D2). It is new to the Composition: the accepted Skill holds nothing from it yet.\n",
+        "- There is no `inputs/reviewer/`: the Composition no longer declares input `reviewer`.\n",
+        "- `diffs/reviewer.diff`: every file input `reviewer` had at the Revision the accepted Skill was produced from, shown as removed.\n",
+        "- There is no `inputs/gone/`:",
+        "### Input `writer`\n\nNew input: added to the Composition since the Skill was accepted, so nothing in `current/` comes from it yet. Bring in what the written intent asks for from `inputs/writer/`.\n",
+        "### Input `reviewer`\n\nRemoved input: the Composition no longer declares it. Drop what it contributed to `current/` (and so to the pre-filled `output/`).\n\nIts files at the Revision the accepted Skill was produced from (full diff in `diffs/reviewer.diff`):\n\n- removed: `SKILL.md`\n- removed: `references/checklist.md`\n",
+        "### Input `gone`\n\nRemoved input: the Composition no longer declares it. Drop what it contributed to `current/` (and so to the pre-filled `output/`).\nIts files at the Revision the accepted Skill was produced from are unavailable: use `current/` and the written intent to tell what it contributed.\n",
+        "### Input `asker`\n\nChanged files (full diff in `diffs/asker.diff`):",
+    ] {
+        assert!(brief.contains(expected), "missing {expected:?} in\n{brief}");
+    }
+    // Neither a new nor a removed input is reported as an unreachable
+    // Revision.
+    assert!(!brief.contains("Unknown:"), "{brief}");
+    assert!(!brief.contains("- `inputs/reviewer/`"), "{brief}");
+    Ok(())
+}
+
+/// A single removed input is named in the singular.
+#[test]
+fn composition_with_one_removed_input_names_it() -> TestResult {
+    let mut job = composition_job(true)?;
+    let Inputs::Composition(inputs) = &mut job.inputs else {
+        panic!("not a Composition");
+    };
+    inputs.insert(Name::new("gone")?, InputRevisions::Removed { old: None });
+    let staging = Staging::create(job)?;
+    let brief = read(&staging.path().join("BRIEF.md"))?;
+    assert!(
+        brief.contains(
+            "a Composition of 3 upstream Skills (inputs `asker`, `reviewer`, `writer`).\nThe Composition no longer declares the input `gone`: drop what it contributed.\n"
+        ),
+        "{brief}"
+    );
     Ok(())
 }
 

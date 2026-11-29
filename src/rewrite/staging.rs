@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use super::brief::{self, Prefill, UpstreamChange};
-use super::{Inputs, Job, Proposal, RewriteError, output};
+use super::brief::{self, Membership, Prefill, UpstreamChange};
+use super::{InputRevisions, Inputs, Job, Proposal, RewriteError, output};
 use crate::adaptation::SkillTree;
 use crate::collection::manifest::FrontmatterRules;
 use crate::diff::TreeDiff;
@@ -32,6 +32,10 @@ pub const OUTPUT_DIR: &str = "output";
 
 /// Prefix of staging directories in the system temporary directory.
 const STAGING_PREFIX: &str = "skill-curator-rewrite-";
+/// Label of the old Revision of a Composition input in its diff.
+const OLD_LABEL: &str = "old";
+/// Label of the new Revision of a Composition input in its diff.
+const NEW_LABEL: &str = "new";
 /// Name of the diff of an Adaptation's upstream Skill, in `diffs/`.
 const UPSTREAM_DIFF: &str = "upstream";
 /// Mode of read-only files and directories that can be traversed or run.
@@ -90,6 +94,7 @@ impl Staging {
                 }
                 changes.push(UpstreamChange {
                     input: None,
+                    membership: Membership::Retained,
                     diff: base
                         .as_ref()
                         .map(|base| TreeDiff::new(base, upstream, BASE_DIR, UPSTREAM_DIR)),
@@ -100,23 +105,39 @@ impl Staging {
                 fs::create_dir(&inputs_dir).map_err(staging_error(&inputs_dir))?;
                 sealed.push(inputs_dir.clone());
                 for (name, revisions) in inputs {
-                    revisions.new.write_new(&inputs_dir.join(name.as_str()))?;
+                    let (membership, diff) = match revisions {
+                        InputRevisions::Retained { old, new } => {
+                            new.write_new(&inputs_dir.join(name.as_str()))?;
+                            let diff = old
+                                .as_ref()
+                                .map(|old| TreeDiff::new(old, new, OLD_LABEL, NEW_LABEL));
+                            (Membership::Retained, diff)
+                        }
+                        InputRevisions::Added { new } => {
+                            new.write_new(&inputs_dir.join(name.as_str()))?;
+                            (Membership::Added, None)
+                        }
+                        // A removed input has no view: its diff shows every
+                        // file it had as removed.
+                        InputRevisions::Removed { old } => {
+                            let diff = old.as_ref().map(|old| {
+                                TreeDiff::new(old, &SkillTree::default(), OLD_LABEL, NEW_LABEL)
+                            });
+                            (Membership::Removed, diff)
+                        }
+                    };
                     changes.push(UpstreamChange {
                         input: Some(name.clone()),
-                        diff: revisions
-                            .old
-                            .as_ref()
-                            .map(|old| TreeDiff::new(old, &revisions.new, "old", "new")),
+                        membership,
+                        diff,
                     });
                 }
             }
         }
         let diffs = changes
             .iter()
-            .filter_map(|change| {
-                let diff = change.diff.as_ref().filter(|diff| !diff.is_empty())?;
-                Some((diff_path(change.input.as_ref()), diff))
-            })
+            .filter(|change| change.has_diff())
+            .filter_map(|change| Some((diff_path(change.input.as_ref()), change.diff.as_ref()?)))
             .collect::<Vec<_>>();
         if !diffs.is_empty() {
             let diffs_dir = root.join(DIFFS_DIR);
@@ -361,8 +382,7 @@ mod tests {
         let staging = Staging::create(job(
             Inputs::Composition(BTreeMap::from([(
                 Name::new("a").unwrap(),
-                InputRevisions {
-                    old: None,
+                InputRevisions::Added {
                     new: tree(&[("SKILL.md", "x")]),
                 },
             )])),

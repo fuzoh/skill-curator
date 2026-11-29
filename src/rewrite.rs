@@ -14,7 +14,7 @@
 //! ├── BRIEF.md              instructions: intent, D1 rules, upstream changes
 //! ├── base/                 det(R_old) of an Adaptation, when reachable
 //! ├── upstream/             det(R_new) of an Adaptation
-//! ├── inputs/<input>/       post-D2 view of each Composition input at R_new
+//! ├── inputs/<input>/       post-D2 view of each declared Composition input at R_new
 //! ├── diffs/<name>.diff     R_old -> R_new diff (Adaptation: upstream.diff)
 //! ├── current/              accepted_local, when the Skill was accepted before
 //! └── output/               writable; pre-populated, receives the proposed Skill
@@ -59,18 +59,38 @@ pub enum Inputs {
         /// `det(R_new)`: the deterministic adaptation at the new Revision.
         upstream: SkillTree,
     },
-    /// A Composition, by input name.
+    /// A Composition, by input name. Holds the inputs the Composition
+    /// declares now and, when it was accepted before, the inputs it no
+    /// longer declares.
     Composition(BTreeMap<Name, InputRevisions>),
 }
 
-/// One Composition input at the old and the new Revision, after its D2 rules.
+/// One Composition input at the old and the new Revision, after its D2
+/// rules, and whether the Composition gained or lost it since the Skill
+/// was accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InputRevisions {
-    /// The input at the Revision the accepted Skill was produced from, when
-    /// reachable.
-    pub old: Option<SkillTree>,
-    /// The input at the new Revision.
-    pub new: SkillTree,
+pub enum InputRevisions {
+    /// An input of the accepted Skill that the Composition still declares.
+    Retained {
+        /// The input at the Revision the accepted Skill was produced from;
+        /// `None` when that Revision is unreachable.
+        old: Option<SkillTree>,
+        /// The input at the new Revision.
+        new: SkillTree,
+    },
+    /// An input the accepted Skill was not produced from: added to the
+    /// Composition since, or any input of a Composition never accepted.
+    Added {
+        /// The input at the new Revision.
+        new: SkillTree,
+    },
+    /// An input of the accepted Skill that the Composition no longer
+    /// declares: what it contributed should go.
+    Removed {
+        /// The input at the Revision the accepted Skill was produced from;
+        /// `None` when that Revision is unreachable.
+        old: Option<SkillTree>,
+    },
 }
 
 /// One rewrite job for the Skill `skill`.

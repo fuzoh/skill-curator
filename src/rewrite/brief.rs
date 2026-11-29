@@ -21,15 +21,48 @@ pub(super) enum Prefill {
     Empty,
 }
 
+/// Whether a Composition input is new, kept, or gone since the Skill was
+/// accepted. An Adaptation's upstream Skill is always retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Membership {
+    /// An input of the accepted Skill, still declared.
+    Retained,
+    /// An input the accepted Skill was not produced from.
+    Added,
+    /// An input of the accepted Skill, no longer declared.
+    Removed,
+}
+
 /// Upstream changes of the Adaptation's upstream Skill (`input` is `None`)
 /// or of one Composition input.
 #[derive(Debug, Clone)]
 pub(super) struct UpstreamChange {
     /// The Composition input, if any.
     pub input: Option<Name>,
-    /// Changes from the old to the new Revision; `None` when the old
-    /// Revision is unavailable.
+    /// Whether the input is new, kept, or gone.
+    pub membership: Membership,
+    /// Changes from the old to the new Revision (every file removed, for a
+    /// removed input); `None` when the old Revision is unavailable or the
+    /// input is new.
     pub diff: Option<TreeDiff>,
+}
+
+impl UpstreamChange {
+    /// Whether the diff holds changes, so that it is written to `diffs/`.
+    pub(super) fn has_diff(&self) -> bool {
+        self.diff.as_ref().is_some_and(|diff| !diff.is_empty())
+    }
+}
+
+/// The Composition inputs among `changes` with the given membership, as a
+/// list of code spans.
+fn input_names(changes: &[UpstreamChange], membership: impl Fn(Membership) -> bool) -> Vec<String> {
+    changes
+        .iter()
+        .filter(|change| membership(change.membership))
+        .filter_map(|change| change.input.as_ref())
+        .map(|name| format!("`{name}`"))
+        .collect()
 }
 
 /// Renders the brief of `job`.
@@ -44,17 +77,28 @@ pub(super) fn render(job: &Job, changes: &[UpstreamChange], prefill: Prefill) ->
                 "skill-curator needs a rewrite of the Skill `{skill}`, an Adaptation of one upstream Skill."
             );
         }
-        Inputs::Composition(inputs) => {
-            let names = inputs
-                .keys()
-                .map(|name| format!("`{name}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
+        Inputs::Composition(_) => {
+            let declared = input_names(changes, |membership| membership != Membership::Removed);
             let _ = writeln!(
                 text,
-                "skill-curator needs a rewrite of the Skill `{skill}`, a Composition of {} upstream Skills (inputs {names}).",
-                inputs.len()
+                "skill-curator needs a rewrite of the Skill `{skill}`, a Composition of {} upstream Skills (inputs {}).",
+                declared.len(),
+                declared.join(", ")
             );
+            let removed = input_names(changes, |membership| membership == Membership::Removed);
+            if !removed.is_empty() {
+                let _ = writeln!(
+                    text,
+                    "The Composition no longer declares {} {}: drop what {} contributed.",
+                    if removed.len() == 1 {
+                        "the input"
+                    } else {
+                        "the inputs"
+                    },
+                    removed.join(", "),
+                    if removed.len() == 1 { "it" } else { "they" },
+                );
+            }
         }
     }
     let _ = writeln!(
@@ -145,10 +189,7 @@ fn views(text: &mut String, job: &Job, changes: &[UpstreamChange]) {
                     text,
                     "- `{BASE_DIR}/`: the upstream Skill at the Revision the accepted Skill was produced from, after the same rules (`det(R_old)`)."
                 );
-                if changes
-                    .iter()
-                    .any(|change| change.diff.as_ref().is_some_and(|diff| !diff.is_empty()))
-                {
+                if changes.iter().any(UpstreamChange::has_diff) {
                     let _ = writeln!(
                         text,
                         "- `{}`: the changes from `{BASE_DIR}/` to `{UPSTREAM_DIR}/`.",
@@ -172,16 +213,42 @@ fn views(text: &mut String, job: &Job, changes: &[UpstreamChange]) {
                 let Some(input) = &change.input else {
                     continue;
                 };
-                let _ = writeln!(
-                    text,
-                    "- `{INPUTS_DIR}/{input}/`: input `{input}` at the new Revision, after its file rules (D2)."
-                );
-                if change.diff.as_ref().is_some_and(|diff| !diff.is_empty()) {
-                    let _ = writeln!(
-                        text,
-                        "- `{}`: the changes of input `{input}` since the Revision the accepted Skill was produced from.",
-                        diff_path(Some(input))
-                    );
+                match change.membership {
+                    Membership::Retained => {
+                        let _ = writeln!(
+                            text,
+                            "- `{INPUTS_DIR}/{input}/`: input `{input}` at the new Revision, after its file rules (D2)."
+                        );
+                    }
+                    Membership::Added => {
+                        let _ = writeln!(
+                            text,
+                            "- `{INPUTS_DIR}/{input}/`: input `{input}` at the new Revision, after its file rules (D2).{}",
+                            if job.current.is_some() {
+                                " It is new to the Composition: the accepted Skill holds nothing from it yet."
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    Membership::Removed => {
+                        let _ = writeln!(
+                            text,
+                            "- There is no `{INPUTS_DIR}/{input}/`: the Composition no longer declares input `{input}`."
+                        );
+                    }
+                }
+                if change.has_diff() {
+                    let what = if change.membership == Membership::Removed {
+                        format!(
+                            "every file input `{input}` had at the Revision the accepted Skill was produced from, shown as removed"
+                        )
+                    } else {
+                        format!(
+                            "the changes of input `{input}` since the Revision the accepted Skill was produced from"
+                        )
+                    };
+                    let _ = writeln!(text, "- `{}`: {what}.", diff_path(Some(input)));
                 }
             }
         }
@@ -206,15 +273,53 @@ fn upstream_changes(text: &mut String, changes: &[UpstreamChange], accepted: boo
         if let Some(input) = &change.input {
             let _ = writeln!(text, "### Input `{input}`\n");
         }
-        match change.diff.as_ref().map(|diff| (diff, diff.summary())) {
-            None if accepted => text.push_str(
+        let summary = change.diff.as_ref().map(TreeDiff::summary);
+        match (change.membership, summary) {
+            (Membership::Removed, _) if !accepted => {
+                text.push_str(
+                    "Removed input: the Composition no longer declares it. Leave it out.\n",
+                );
+            }
+            (_, None) if !accepted => {
+                text.push_str("Nothing to compare: the Skill has not been accepted before.\n");
+            }
+            (Membership::Added, _) => {
+                let input = change.input.as_ref().map_or(UPSTREAM_DIR, Name::as_str);
+                let _ = writeln!(
+                    text,
+                    "New input: added to the Composition since the Skill was accepted, so nothing in `{CURRENT_DIR}/` comes from it yet. Bring in what the written intent asks for from `{INPUTS_DIR}/{input}/`."
+                );
+            }
+            (Membership::Removed, summary) => {
+                let _ = writeln!(
+                    text,
+                    "Removed input: the Composition no longer declares it. Drop what it contributed to `{CURRENT_DIR}/` (and so to the pre-filled `{OUTPUT_DIR}/`)."
+                );
+                match summary {
+                    None => {
+                        let _ = writeln!(
+                            text,
+                            "Its files at the Revision the accepted Skill was produced from are unavailable: use `{CURRENT_DIR}/` and the written intent to tell what it contributed."
+                        );
+                    }
+                    Some(None) => {}
+                    Some(Some(summary)) => {
+                        let _ = writeln!(
+                            text,
+                            "\nIts files at the Revision the accepted Skill was produced from (full diff in `{}`):\n",
+                            diff_path(change.input.as_ref())
+                        );
+                        text.push_str(&summary);
+                    }
+                }
+            }
+            (Membership::Retained, None) => text.push_str(
                 "Unknown: the Revision the accepted Skill was produced from is unavailable.\n",
             ),
-            None => text.push_str("Nothing to compare: the Skill has not been accepted before.\n"),
-            Some((_, None)) => {
+            (Membership::Retained, Some(None)) => {
                 text.push_str("None since the Revision the accepted Skill was produced from.\n");
             }
-            Some((_, Some(summary))) => {
+            (Membership::Retained, Some(Some(summary))) => {
                 let _ = writeln!(
                     text,
                     "Changed files (full diff in `{}`):\n",
