@@ -277,6 +277,11 @@ impl InstallState {
         }
     }
 
+    /// Forgets every Skill recorded in `skills_dir`.
+    pub fn forget_skills_dir(&mut self, skills_dir: &Path) {
+        self.skills_dirs.remove(skills_dir);
+    }
+
     /// Hash recorded for the instruction file at `path`.
     #[must_use]
     pub fn instruction_file(&self, path: &Path) -> Option<&Digest> {
@@ -415,6 +420,10 @@ mod tests {
         state.forget_skill(skills, &name("b"));
         assert!(state.skills_dirs.is_empty());
         state.forget_skill(skills, &name("b"));
+        state.record_skill(&name("shared"), skills, &name("a"), file_digest(b"a"));
+        state.record_skill(&name("shared"), skills, &name("b"), file_digest(b"b"));
+        state.forget_skills_dir(skills);
+        assert!(state.skills_dirs.is_empty());
 
         let file = Path::new("/srv/AGENTS.md");
         state.record_instruction_file(&name("shared"), file, file_digest(b""));

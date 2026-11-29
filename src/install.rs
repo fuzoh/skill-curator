@@ -20,13 +20,17 @@
 //!   **manual edits**: it is not overwritten or deleted unless
 //!   [`Options::force`] is set;
 //! - a managed Skill that is no longer declared, or a managed location of a
-//!   Destination that is no longer enabled or has moved, is **pruned**.
+//!   Destination that is no longer enabled or has moved, is **pruned**;
+//! - a managed location that can no longer be pruned without following a
+//!   symbolic link or writing into the Collection is **unreachable**: it is
+//!   left in place, and [`Options::force`] makes the state forget it.
 //!
 //! Locations are also compared once the symbolic links among their ancestors
 //! are [resolved](resolve): no location may resolve into the Collection or
 //! into another enabled Destination's location, and a recorded location that
 //! resolves to one an enabled Destination writes (the same directory spelled
-//! another way, such as through a linked `~/.claude`) is taken over under the
+//! another way, such as through a linked `~/.claude`, or a recorded location
+//! that was itself replaced by a symbolic link to it) is taken over under the
 //! new spelling instead of being pruned.
 //!
 //! All writes go through a staging entry next to the location and a rename, so
@@ -61,8 +65,9 @@ const STAGING_PREFIX: &str = ".skill-curator-";
 pub struct Options {
     /// Report what would change without writing anything.
     pub dry_run: bool,
-    /// Overwrite or delete managed locations that have manual edits. Unmanaged
-    /// locations are never touched, even with `force`.
+    /// Overwrite or delete managed locations that have manual edits, and
+    /// forget unreachable ones. Unmanaged locations are never touched, even
+    /// with `force`.
     pub force: bool,
 }
 
@@ -201,6 +206,12 @@ pub enum Outcome {
     /// A managed copy that is no longer wanted was already gone; the state
     /// forgets it.
     Forgotten,
+    /// A managed location that is no longer wanted cannot be pruned safely;
+    /// because of `--force`, the state forgets it and leaves it in place.
+    Disowned {
+        /// Why it cannot be pruned.
+        reason: String,
+    },
     /// Already up to date.
     Unchanged,
     /// A managed copy has manual edits; nothing was written.
@@ -209,6 +220,12 @@ pub enum Outcome {
         reason: String,
         /// Whether the copy was to be deleted rather than replaced.
         removal: bool,
+    },
+    /// A managed location that is no longer wanted cannot be pruned safely;
+    /// it is left in place and still recorded.
+    Unreachable {
+        /// Why it cannot be pruned.
+        reason: String,
     },
     /// The location exists but was not written by `skill-curator`; it is left
     /// untouched.
@@ -236,6 +253,7 @@ impl Outcome {
         matches!(
             self,
             Self::ManualEdits { .. }
+                | Self::Unreachable { .. }
                 | Self::Unmanaged { .. }
                 | Self::NotAccepted { .. }
                 | Self::Failed { .. }
@@ -291,6 +309,13 @@ impl Item {
             Outcome::Forgotten => format!(
                 "{location} is already gone; {} it",
                 verb("forgot", "would forget")
+            ),
+            Outcome::Disowned { reason } => format!(
+                "{} {location}, which cannot be pruned ({reason}); what skill-curator installed there is left in place and no longer managed (--force)",
+                verb("forgot", "would forget")
+            ),
+            Outcome::Unreachable { reason } => format!(
+                "{location} is no longer installed by skill-curator but cannot be pruned ({reason}); it is left in place; run `skill-curator install --force` to forget it, leaving what is there unmanaged"
             ),
             Outcome::Unchanged => format!("{location} is unchanged"),
             Outcome::ManualEdits { reason, removal } => {
@@ -588,10 +613,19 @@ impl Layout {
 
     /// Moves the records of locations no enabled Destination writes as
     /// spelled, but that resolve to a location one writes, to that
-    /// location's spelling. Returns whether `state` changed.
+    /// location's spelling. A recorded location that is now itself a
+    /// symbolic link (a Skills directory moved into a dotfiles repository
+    /// and linked back, for example) is followed for this comparison only:
+    /// nothing is ever written through it. Returns whether `state` changed.
     fn adopt(&self, state: &mut InstallState) -> bool {
         let written_at = |path: &Path, what: &str| {
-            let resolved = resolve::resolve(path).ok()?;
+            let is_link =
+                fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+            let resolved = if is_link {
+                fs::canonicalize(path).ok()?
+            } else {
+                resolve::resolve(path).ok()?
+            };
             self.written
                 .iter()
                 .find(|written| written.what == what && written.resolved.as_ref() == Ok(&resolved))
@@ -644,6 +678,9 @@ enum StepKind {
         forced: bool,
     },
     Forget,
+    Disown {
+        reason: String,
+    },
     Unchanged {
         digest: Digest,
     },
@@ -657,6 +694,7 @@ impl StepKind {
             Self::Update { forced, .. } => Outcome::Updated { forced },
             Self::Remove { forced } => Outcome::Removed { forced },
             Self::Forget => Outcome::Forgotten,
+            Self::Disown { reason } => Outcome::Disowned { reason },
             Self::Unchanged { .. } => Outcome::Unchanged,
             Self::Blocked(outcome) => outcome,
         }
@@ -975,12 +1013,11 @@ impl Planner<'_> {
             if skills_dirs.contains(dir.as_path()) {
                 continue;
             }
-            if let Some(reason) = skills_dir_problem(dir).or_else(|| self.layout.stale_problem(dir))
-            {
+            if let Some(kind) = self.stale_skills_dir(dir) {
                 self.push(
                     &managed.destination,
                     Location::SkillsDir { path: dir.clone() },
-                    StepKind::Blocked(Outcome::Failed { reason }),
+                    kind,
                 );
                 continue;
             }
@@ -998,7 +1035,7 @@ impl Planner<'_> {
                 continue;
             }
             let kind = match self.layout.stale_problem(path) {
-                Some(reason) => StepKind::Blocked(Outcome::Failed { reason }),
+                Some(reason) => self.unreachable(reason),
                 None => plan_removal(&managed.hash, find_file(path), self.force, "contents"),
             };
             self.push(
@@ -1006,6 +1043,41 @@ impl Planner<'_> {
                 Location::InstructionFile { path: path.clone() },
                 kind,
             );
+        }
+    }
+}
+
+impl Planner<'_> {
+    /// What to do with the recorded Skills directory `dir`, which no enabled
+    /// Destination writes any more, when its Skills cannot be pruned one by
+    /// one: it cannot be read, is now a symbolic link (never followed) or
+    /// not a directory, or resolves into the Collection.
+    fn stale_skills_dir(&self, dir: &Path) -> Option<StepKind> {
+        let reason = match fs::symlink_metadata(dir) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Some(StepKind::Blocked(Outcome::Failed {
+                    reason: format!("cannot read it: {err}"),
+                }));
+            }
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Some("it is now a symbolic link, which skill-curator never follows".to_owned())
+            }
+            Ok(metadata) if !metadata.is_dir() => Some("it is no longer a directory".to_owned()),
+            Ok(_) => None,
+        };
+        reason
+            .or_else(|| self.layout.stale_problem(dir))
+            .map(|reason| self.unreachable(reason))
+    }
+
+    /// A managed location that can no longer be pruned: reported, or
+    /// forgotten with `--force`. What is there is left in place either way.
+    fn unreachable(&self, reason: String) -> StepKind {
+        if self.force {
+            StepKind::Disown { reason }
+        } else {
+            StepKind::Blocked(Outcome::Unreachable { reason })
         }
     }
 }
@@ -1061,6 +1133,13 @@ fn apply(step: &Step, state: &mut InstallState, state_path: &Path) -> Result<Out
             state.save(state_path)?;
             Outcome::Forgotten
         }
+        StepKind::Disown { reason } => {
+            forget(state, &step.location);
+            state.save(state_path)?;
+            Outcome::Disowned {
+                reason: reason.clone(),
+            }
+        }
     };
     Ok(outcome)
 }
@@ -1090,7 +1169,7 @@ fn forget(state: &mut InstallState, location: &Location) {
     match location {
         Location::Skill { name, dir } => state.forget_skill(dir, name),
         Location::InstructionFile { path } => state.forget_instruction_file(path),
-        Location::SkillsDir { .. } => {}
+        Location::SkillsDir { path } => state.forget_skills_dir(path),
     }
 }
 
@@ -1306,6 +1385,7 @@ mod tests {
                 removal: false,
             },
             Outcome::Unmanaged { reason: reason() },
+            Outcome::Unreachable { reason: reason() },
             Outcome::NotAccepted { reason: reason() },
             Outcome::Failed { reason: reason() },
         ] {
@@ -1316,6 +1396,7 @@ mod tests {
             Outcome::Updated { forced: true },
             Outcome::Removed { forced: false },
             Outcome::Forgotten,
+            Outcome::Disowned { reason: reason() },
             Outcome::Unchanged,
         ] {
             assert!(!outcome.is_pending(), "{outcome:?}");
@@ -1387,6 +1468,30 @@ mod tests {
         )
         .describe(false);
         assert!(unmanaged.contains("`npx skills`"), "{unmanaged}");
+
+        let dir = Location::SkillsDir {
+            path: PathBuf::from("/h/.claude/skills"),
+        };
+        assert_eq!(
+            item(
+                &dir,
+                Outcome::Unreachable {
+                    reason: "why".to_owned()
+                }
+            )
+            .describe(false),
+            "claude: the Skills directory /h/.claude/skills is no longer installed by skill-curator but cannot be pruned (why); it is left in place; run `skill-curator install --force` to forget it, leaving what is there unmanaged"
+        );
+        assert_eq!(
+            item(
+                &dir,
+                Outcome::Disowned {
+                    reason: "why".to_owned()
+                }
+            )
+            .describe(true),
+            "claude: would forget the Skills directory /h/.claude/skills, which cannot be pruned (why); what skill-curator installed there is left in place and no longer managed (--force)"
+        );
 
         let not_accepted = Item {
             destination: None,

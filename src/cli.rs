@@ -62,7 +62,8 @@ pub struct InstallArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Overwrite or delete Skills and instruction files that skill-curator
-    /// installed and that were edited in a Destination since. Files
+    /// installed and that were edited in a Destination since, and forget
+    /// those it can no longer prune safely, leaving them in place. Files
     /// skill-curator did not install are never touched.
     #[arg(long)]
     pub force: bool,

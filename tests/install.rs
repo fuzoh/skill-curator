@@ -1041,19 +1041,158 @@ fn copies_reached_through_the_collection_are_not_pruned() -> TestResult {
     symlink(&inside, fixture.home().join(".pi/agent"))?;
     let before = entries(&inside)?;
     fixture.write_machine("[destinations.pi]\nenabled = false\n")?;
-    let assert = fixture.install(&["--force"]).code(FAILURE);
+    let assert = fixture.install(&[]).code(FAILURE);
+    let out = stdout(&assert);
+    for location in [
+        format!("the Skills directory {}", fixture.pi_skills().display()),
+        format!(
+            "the instruction file {}",
+            fixture.home().join(".pi/agent/AGENTS.md").display()
+        ),
+    ] {
+        assert!(
+            out.contains(&format!(
+                "pi: {location} is no longer installed by skill-curator but cannot be pruned (it resolves to "
+            )),
+            "{out}"
+        );
+    }
+    assert!(
+        out.contains("run `skill-curator install --force` to forget it"),
+        "{out}"
+    );
+    assert!(!out.contains("pi: removed"), "{out}");
+    assert!(out.contains(" 0 removed, "), "{out}");
+    assert_eq!(entries(&inside)?, before);
+
+    // `--force` forgets them without deleting anything in the Collection.
+    let assert = fixture.install(&["--force"]).success();
     let out = stdout(&assert);
     assert!(
         out.contains(&format!(
-            "pi: the Skills directory {}: failed: it resolves to ",
+            "pi: forgot the Skills directory {}, which cannot be pruned (it resolves to ",
             fixture.pi_skills().display()
         )),
         "{out}"
     );
-    assert!(out.contains("pi: the instruction file "), "{out}");
+    assert!(out.contains("pi: forgot the instruction file "), "{out}");
     assert!(!out.contains("pi: removed"), "{out}");
     assert!(out.contains(" 0 removed, "), "{out}");
     assert_eq!(entries(&inside)?, before);
+    let state = fs::read_to_string(fixture.state_file())?;
+    assert!(!state.contains(".pi"), "{state}");
+    fixture.install(&[]).success();
+    assert_eq!(entries(&inside)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_skills_directory_moved_behind_a_link_is_taken_over_at_its_new_path() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.install(&[]).success();
+    // The copies move into a dotfiles repository and are linked back.
+    let dotfiles = fixture.home().join("dotfiles");
+    fs::create_dir(&dotfiles)?;
+    fs::rename(fixture.claude_skills(), dotfiles.join("skills"))?;
+    symlink(dotfiles.join("skills"), fixture.claude_skills())?;
+    fs::rename(fixture.claude_md(), dotfiles.join("CLAUDE.md"))?;
+    symlink(dotfiles.join("CLAUDE.md"), fixture.claude_md())?;
+    let before = entries(&dotfiles)?;
+
+    // As the refusal of a symbolic link suggests, the Destination now names
+    // the directory the link points to.
+    fixture.write_machine(
+        "[destinations.claude]\nskills_dir = '~/dotfiles/skills'\ninstruction_file = '~/dotfiles/CLAUDE.md'\n",
+    )?;
+    for args in [&["--dry-run"][..], &[][..], &[][..]] {
+        let assert = fixture.install(args).success();
+        let out = stdout(&assert);
+        assert!(
+            out.starts_with("0 added, 0 updated, 0 removed, 6 unchanged, 0 needing attention"),
+            "{out}"
+        );
+        assert_eq!(entries(&dotfiles)?, before);
+    }
+    assert!(fs::symlink_metadata(fixture.claude_skills())?.is_symlink());
+    assert!(fs::symlink_metadata(fixture.claude_md())?.is_symlink());
+    let state = fs::read_to_string(fixture.state_file())?;
+    assert!(!state.contains(".claude"), "{state}");
+    assert!(
+        state.contains(&dotfiles.join("skills").display().to_string()),
+        "{state}"
+    );
+
+    // Updates land at the new path.
+    fixture.write_skill("grill-me", "SKILL.md", "---\nname: grill-me\n---\nNew.\n")?;
+    fixture.accept()?;
+    let assert = fixture.install(&[]).success();
+    assert!(
+        stdout(&assert).contains(&format!(
+            "claude: updated Skill `grill-me` at {}",
+            dotfiles.join("skills/grill-me").display()
+        )),
+        "{}",
+        stdout(&assert)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stale_skills_directory_replaced_by_a_link_or_a_file_is_forgotten_when_forced() -> TestResult {
+    for replacement in ["link", "file"] {
+        let fixture = Fixture::new()?;
+        fixture.install(&[]).success();
+        let elsewhere = fixture.dir.path().join("elsewhere");
+        fs::rename(fixture.pi_skills(), &elsewhere)?;
+        if replacement == "link" {
+            symlink(&elsewhere, fixture.pi_skills())?;
+        } else {
+            fs::write(fixture.pi_skills(), "not a directory\n")?;
+        }
+        let before = entries(&elsewhere)?;
+        fixture.write_machine("[destinations.pi]\nenabled = false\n")?;
+        let reason = if replacement == "link" {
+            "it is now a symbolic link, which skill-curator never follows"
+        } else {
+            "it is no longer a directory"
+        };
+
+        let assert = fixture.install(&[]).code(FAILURE);
+        let out = stdout(&assert);
+        assert!(
+            out.contains(&format!(
+                "pi: the Skills directory {} is no longer installed by skill-curator but cannot be pruned ({reason}); it is left in place",
+                fixture.pi_skills().display()
+            )),
+            "{replacement}: {out}"
+        );
+        assert!(out.contains("1 needing attention"), "{replacement}: {out}");
+
+        let assert = fixture.install(&["--force"]).success();
+        let out = stdout(&assert);
+        assert!(
+            out.contains(&format!(
+                "pi: forgot the Skills directory {}, which cannot be pruned ({reason})",
+                fixture.pi_skills().display()
+            )),
+            "{replacement}: {out}"
+        );
+        assert_eq!(entries(&elsewhere)?, before, "{replacement}");
+        let state = fs::read_to_string(fixture.state_file())?;
+        assert!(!state.contains(".pi"), "{replacement}: {state}");
+
+        // Later runs no longer need `--force`, and leave the replacement alone.
+        fixture.install(&[]).success();
+        assert_eq!(entries(&elsewhere)?, before, "{replacement}");
+        if replacement == "link" {
+            assert!(fs::symlink_metadata(fixture.pi_skills())?.is_symlink());
+        } else {
+            assert_eq!(
+                fs::read_to_string(fixture.pi_skills())?,
+                "not a directory\n"
+            );
+        }
+    }
     Ok(())
 }
 
