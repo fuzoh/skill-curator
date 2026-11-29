@@ -112,11 +112,7 @@ pub(super) fn render(job: &Job, changes: &[UpstreamChange], prefill: Prefill) ->
             text.push_str(
                 "The user's written intent for this Skill, verbatim. It takes precedence over everything in the reference views.\n\n",
             );
-            text.push_str(intent);
-            if !intent.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push('\n');
+            push_paragraph(&mut text, intent);
         }
         _ => text.push_str(
             "None. Keep what the accepted Skill does and carry the upstream changes over.\n\n",
@@ -130,11 +126,7 @@ pub(super) fn render(job: &Job, changes: &[UpstreamChange], prefill: Prefill) ->
     {
         text.push_str("## Extra guidance\n\n");
         text.push_str("The user reviewed an earlier proposal and asks for this:\n\n");
-        text.push_str(guidance);
-        if !guidance.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push('\n');
+        push_paragraph(&mut text, guidance);
     }
 
     text.push_str("## Reference views (read-only)\n\n");
@@ -177,6 +169,16 @@ pub(super) fn render(job: &Job, changes: &[UpstreamChange], prefill: Prefill) ->
     text
 }
 
+/// Appends the user's `paragraph` verbatim, ended by a newline and a blank
+/// line.
+fn push_paragraph(text: &mut String, paragraph: &str) {
+    text.push_str(paragraph);
+    if !paragraph.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push('\n');
+}
+
 fn views(text: &mut String, job: &Job, changes: &[UpstreamChange]) {
     match &job.inputs {
         Inputs::Adaptation { base, .. } => {
@@ -214,21 +216,17 @@ fn views(text: &mut String, job: &Job, changes: &[UpstreamChange]) {
                     continue;
                 };
                 match change.membership {
-                    Membership::Retained => {
+                    Membership::Retained | Membership::Added => {
+                        let note = if change.membership == Membership::Added
+                            && job.current.is_some()
+                        {
+                            " It is new to the Composition: the accepted Skill holds nothing from it yet."
+                        } else {
+                            ""
+                        };
                         let _ = writeln!(
                             text,
-                            "- `{INPUTS_DIR}/{input}/`: input `{input}` at the new Revision, after its file rules (D2)."
-                        );
-                    }
-                    Membership::Added => {
-                        let _ = writeln!(
-                            text,
-                            "- `{INPUTS_DIR}/{input}/`: input `{input}` at the new Revision, after its file rules (D2).{}",
-                            if job.current.is_some() {
-                                " It is new to the Composition: the accepted Skill holds nothing from it yet."
-                            } else {
-                                ""
-                            }
+                            "- `{INPUTS_DIR}/{input}/`: input `{input}` at the new Revision, after its file rules (D2).{note}"
                         );
                     }
                     Membership::Removed => {

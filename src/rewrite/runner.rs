@@ -160,9 +160,7 @@ impl Runner {
             })
         }
     }
-}
 
-impl Runner {
     /// Arguments of the agent started in the staging directory `staging`:
     /// the first message, after the options that keep Claude Code from
     /// loading files of the reference views as instructions.
