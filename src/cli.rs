@@ -258,7 +258,7 @@ fn run_check(cli: &Cli, args: &SelectArgs) -> Result<(), Error> {
     let plan = update::check(&collection, &cache, &args.selection())?;
     let stdout = io::stdout();
     plan.write_table(&mut stdout.lock())
-        .map_err(|err| Error::Update(update::UpdateError::Terminal(err)))?;
+        .map_err(update::UpdateError::Terminal)?;
     match plan.pending() {
         0 => Ok(()),
         count => Err(Error::Unresolved { count }),
@@ -309,11 +309,11 @@ fn run_update(cli: &Cli, args: &UpdateArgs) -> Result<(), Error> {
     let report = update::update(&collection, plan, &mut session)?;
     drop(session);
     if !report.skills.is_empty() {
-        writeln!(terminal_out).map_err(|err| Error::Update(update::UpdateError::Terminal(err)))?;
+        writeln!(terminal_out).map_err(update::UpdateError::Terminal)?;
     }
     for (name, outcome) in &report.skills {
         writeln!(terminal_out, "{}", outcome.describe(name))
-            .map_err(|err| Error::Update(update::UpdateError::Terminal(err)))?;
+            .map_err(update::UpdateError::Terminal)?;
     }
     if report.stopped {
         return Err(Error::Stopped {

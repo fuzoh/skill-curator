@@ -12,7 +12,7 @@ use crate::rewrite::{self, Editor, Job, Proposal, RewriteError, Runner};
 use crate::safety::Name;
 
 use super::UpdateError;
-use super::persist::Persister;
+use super::persist::persist;
 use super::plan::{Change, Entry, Plan, PlannedSkill, clean};
 
 /// Exit code of a process stopped by Ctrl-C, as shells report it.
@@ -269,7 +269,6 @@ pub fn update(
             }),
         }
     }
-    let mut persister = Persister::new(collection);
     if batch.is_empty() && agent.is_empty() {
         say(session, "Nothing to update.")?;
         return Ok(report);
@@ -278,7 +277,7 @@ pub fn update(
         match session.confirm_batch(&batch)? {
             Some(true) => {
                 for update in batch {
-                    let outcome = session.gate.hold(|| apply(&mut persister, &update));
+                    let outcome = session.gate.hold(|| apply(collection, &update));
                     report.skills.push((update.name, outcome));
                 }
             }
@@ -304,7 +303,7 @@ pub fn update(
     let mut pending = agent.into_iter().enumerate();
     while let Some((index, update)) = pending.next() {
         let name = update.name.clone();
-        match session.review(index + 1, total, update, &mut persister)? {
+        match session.review(index + 1, total, update, collection)? {
             Some(outcome) => report.skills.push((name, outcome)),
             None => {
                 report.stopped = true;
@@ -319,8 +318,13 @@ pub fn update(
     Ok(report)
 }
 
-fn apply(persister: &mut Persister<'_>, update: &BatchUpdate) -> Outcome {
-    match persister.persist(&update.name, update.tree.as_ref(), &update.entry) {
+fn apply(collection: &Collection, update: &BatchUpdate) -> Outcome {
+    match persist(
+        collection,
+        &update.name,
+        update.tree.as_ref(),
+        &update.entry,
+    ) {
         Ok(()) if update.tree.is_some() => Outcome::Updated,
         Ok(()) => Outcome::Bumped,
         Err(err) => Outcome::Failed(err),
@@ -396,14 +400,14 @@ impl Session<'_> {
             batch.len()
         );
         for update in batch {
-            let line = match update.diff.as_ref().map(|diff| (diff, diff.summary())) {
+            let line = match update.diff.as_ref().map(TreeDiff::summary) {
                 None => "advance the pinned Revision only".to_owned(),
-                Some((_, Some(summary))) => format!(
+                Some(Some(summary)) => format!(
                     "replace {SKILLS_DIR}/{}/:\n{}",
                     update.name,
                     indent(&summary)
                 ),
-                Some((_, None)) => {
+                Some(None) => {
                     format!("replace {SKILLS_DIR}/{}/ (no file changes)", update.name)
                 }
             };
@@ -470,7 +474,7 @@ impl Session<'_> {
         index: usize,
         total: usize,
         update: AgentUpdate,
-        persister: &mut Persister<'_>,
+        collection: &Collection,
     ) -> Result<Option<Outcome>, UpdateError> {
         let AgentUpdate {
             name,
@@ -544,7 +548,7 @@ impl Session<'_> {
                     Action::Accept => {
                         let result = self
                             .gate
-                            .hold(|| persister.persist(&name, Some(&current.skill), &entry));
+                            .hold(|| persist(collection, &name, Some(&current.skill), &entry));
                         return Ok(Some(match result {
                             Ok(()) => Outcome::Accepted,
                             Err(err) => Outcome::Failed(err),
