@@ -49,7 +49,9 @@ examine_globs = [
     "src/install.rs",
     "src/install/resolve.rs",
     "src/install/state.rs",
-    # Update conflict handling.
-    "src/conflict.rs",
-    "src/conflict/**/*.rs",
+    # Revision selection for updates (classification, no-op and two-way
+    # detection), update conflict handling (never overwriting manual edits),
+    # and atomic per-Skill persistence of accepted updates.
+    "src/update.rs",
+    "src/update/**/*.rs",
 ]

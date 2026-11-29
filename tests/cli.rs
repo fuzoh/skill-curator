@@ -14,7 +14,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 const SUBCOMMANDS: [&str; 5] = ["status", "check", "update", "materialize", "install"];
 
 /// Subcommands that have no behaviour yet.
-const NOT_IMPLEMENTED: [&str; 3] = ["status", "check", "update"];
+const NOT_IMPLEMENTED: [&str; 1] = ["status"];
 
 /// Exit code for usage errors reported by the argument parser.
 const USAGE_ERROR: i32 = 2;
@@ -246,6 +246,50 @@ fn install_outside_a_collection_fails_without_writing() -> TestResult {
             .stderr(predicate::str::contains("manifest.toml"));
     }
     assert_eq!(std::fs::read_dir(sandbox.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn check_and_update_outside_a_collection_fail_without_writing() -> TestResult {
+    let sandbox = TempDir::new()?;
+    for args in [
+        &["check"][..],
+        &["update", "--dry-run"],
+        &["update", "--manual"],
+    ] {
+        skill_curator(sandbox.path())
+            .args(args)
+            .write_stdin("")
+            .assert()
+            .code(FAILURE)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::starts_with("skill-curator: error: "))
+            .stderr(predicate::str::contains("manifest.toml"));
+        assert_eq!(std::fs::read_dir(sandbox.path())?.count(), 0, "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn check_and_update_take_repeatable_selections() -> TestResult {
+    let sandbox = TempDir::new()?;
+    for name in ["check", "update"] {
+        skill_curator(sandbox.path())
+            .args([name, "--source", "../x"])
+            .assert()
+            .code(USAGE_ERROR);
+        skill_curator(sandbox.path())
+            .args([name, "--help"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("--source <SOURCE>"))
+            .stdout(predicate::str::contains("--skill <SKILL>"));
+    }
+    skill_curator(sandbox.path())
+        .args(["update", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--dry-run"));
     Ok(())
 }
 

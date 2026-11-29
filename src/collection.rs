@@ -396,6 +396,21 @@ impl Collection {
         }))
     }
 
+    /// Text of the written intent of Skill `name`, for an agent rewrite;
+    /// `None` when the Skill has no intent. Bytes that are not valid UTF-8
+    /// are replaced with U+FFFD.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CollectionError`] when the Skill is not declared or its
+    /// intent cannot be read as a regular file of the Collection.
+    pub fn intent_text(&self, name: &Name) -> Result<Option<String>, CollectionError> {
+        let skill = self.declared(name)?;
+        Ok(self
+            .intent_bytes(name, skill)?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
     fn declared(&self, name: &Name) -> Result<&Skill, CollectionError> {
         self.manifest
             .skills
