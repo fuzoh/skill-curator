@@ -13,9 +13,6 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 const SUBCOMMANDS: [&str; 5] = ["status", "check", "update", "materialize", "install"];
 
-/// Subcommands that have no behaviour yet.
-const NOT_IMPLEMENTED: [&str; 1] = ["status"];
-
 /// Exit code for usage errors reported by the argument parser.
 const USAGE_ERROR: i32 = 2;
 /// Exit code for failures after the arguments were accepted.
@@ -204,18 +201,30 @@ fn global_flag_requires_a_value() -> TestResult {
 }
 
 #[test]
-fn unimplemented_subcommands_report_not_implemented_yet() -> TestResult {
+fn every_subcommand_is_implemented() -> TestResult {
     let sandbox = TempDir::new()?;
-    for name in NOT_IMPLEMENTED {
+    for name in SUBCOMMANDS {
         skill_curator(sandbox.path())
             .arg(name)
+            .write_stdin("")
             .assert()
             .code(FAILURE)
-            .stdout(predicate::str::is_empty())
-            .stderr(format!(
-                "skill-curator: error: the `{name}` command is not implemented yet\n"
-            ));
+            .stderr(predicate::str::contains("not implemented").not());
     }
+    Ok(())
+}
+
+#[test]
+fn status_outside_a_collection_fails_without_writing() -> TestResult {
+    let sandbox = TempDir::new()?;
+    skill_curator(sandbox.path())
+        .arg("status")
+        .assert()
+        .code(FAILURE)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::starts_with("skill-curator: error: "))
+        .stderr(predicate::str::contains("manifest.toml"));
+    assert_eq!(std::fs::read_dir(sandbox.path())?.count(), 0);
     Ok(())
 }
 
@@ -317,14 +326,14 @@ fn global_flags_are_accepted_before_and_after_the_subcommand() -> TestResult {
             machine_config,
         ],
     ];
+    // Both spellings reach the command with the given Collection.
+    let manifest = format!("{collection}/manifest.toml");
     for args in invocations {
         skill_curator(sandbox.path())
             .args(&args)
             .assert()
             .code(FAILURE)
-            .stderr(predicate::str::contains(
-                "`status` command is not implemented yet",
-            ));
+            .stderr(predicate::str::contains(manifest.as_str()));
     }
     Ok(())
 }

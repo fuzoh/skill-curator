@@ -54,4 +54,8 @@ examine_globs = [
     # and atomic per-Skill persistence of accepted updates.
     "src/update.rs",
     "src/update/**/*.rs",
+    # Status overview: read-only drift detection (never writing the
+    # Collection, the Source cache, the install state, or a Destination),
+    # and the levels that decide which findings fail the command.
+    "src/status.rs",
 ]

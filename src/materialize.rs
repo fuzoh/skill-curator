@@ -918,7 +918,7 @@ fn replay_frontmatter(
 
 /// Whether `--reset` can rebuild `skill`: only Copy and Adapt Skills have a
 /// deterministic adaptation.
-fn resettable(skill: &Skill) -> bool {
+pub(crate) fn resettable(skill: &Skill) -> bool {
     matches!(skill, Skill::Copy(_) | Skill::Adapt(_))
 }
 
@@ -943,7 +943,7 @@ fn single_provenance<'a>(
 }
 
 /// How the declared upstream Skills differ from the pinned ones, if they do.
-fn identity_change(skill: &Skill, provenance: &[Provenance]) -> Option<String> {
+pub(crate) fn identity_change(skill: &Skill, provenance: &[Provenance]) -> Option<String> {
     let declared = match skill {
         Skill::Copy(copy) => vec![(None, &copy.source, &copy.upstream_path)],
         Skill::Adapt(adapt) => vec![(None, &adapt.source, &adapt.upstream_path)],

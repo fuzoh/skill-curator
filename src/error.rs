@@ -10,11 +10,6 @@ use crate::update::UpdateError;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The named command is part of the v1 surface but has no behaviour yet.
-    NotImplemented {
-        /// Command name as typed on the command line.
-        command: &'static str,
-    },
     /// The process environment does not provide what the command needs,
     /// such as an absolute `HOME`.
     Environment {
@@ -50,13 +45,20 @@ pub enum Error {
         /// Number of paths still needing attention.
         count: usize,
     },
+    /// `status` printed the overview, and items in it need the user's
+    /// attention.
+    StatusUnresolved {
+        /// Number of items needing attention.
+        count: usize,
+    },
 }
 
 impl Error {
     /// Process exit code reported for this error.
     ///
-    /// Exit codes: `0` success, `1` command failure, Skills left needing
-    /// attention, or `update` stopped by the user, `2` usage error reported
+    /// Exit codes: `0` success, `1` command failure, Skills, paths, or
+    /// overview items left needing attention, or `update` stopped by the
+    /// user, `2` usage error reported
     /// by the argument parser, and `130` ([`crate::update::INTERRUPTED`]) when Ctrl-C ends
     /// `update`, directly or by ending its agent or editor.
     pub fn exit_code(&self) -> ExitCode {
@@ -64,8 +66,7 @@ impl Error {
             Self::Update(UpdateError::Interrupted) => {
                 u8::try_from(crate::update::INTERRUPTED).map_or(ExitCode::FAILURE, ExitCode::from)
             }
-            Self::NotImplemented { .. }
-            | Self::Environment { .. }
+            Self::Environment { .. }
             | Self::Collection(_)
             | Self::Materialize(_)
             | Self::Install(_)
@@ -73,7 +74,8 @@ impl Error {
             | Self::Stopped { .. }
             | Self::Interrupt(_)
             | Self::Unresolved { .. }
-            | Self::InstallUnresolved { .. } => ExitCode::FAILURE,
+            | Self::InstallUnresolved { .. }
+            | Self::StatusUnresolved { .. } => ExitCode::FAILURE,
         }
     }
 }
@@ -81,9 +83,6 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotImplemented { command } => {
-                write!(f, "the `{command}` command is not implemented yet")
-            }
             Self::Environment { message } => f.write_str(message),
             Self::Collection(err) => err.fmt(f),
             Self::Materialize(err) => err.fmt(f),
@@ -106,6 +105,12 @@ impl fmt::Display for Error {
                 f,
                 "{count} paths in Destinations need attention; they were left untouched"
             ),
+            Self::StatusUnresolved { count: 1 } => {
+                f.write_str("1 item in the overview needs attention")
+            }
+            Self::StatusUnresolved { count } => {
+                write!(f, "{count} items in the overview need attention")
+            }
         }
     }
 }
@@ -151,12 +156,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn not_implemented_names_the_command() {
-        let err = Error::NotImplemented { command: "status" };
+    fn status_unresolved_counts_the_items_and_fails() {
         assert_eq!(
-            err.to_string(),
-            "the `status` command is not implemented yet"
+            Error::StatusUnresolved { count: 1 }.to_string(),
+            "1 item in the overview needs attention"
         );
+        let err = Error::StatusUnresolved { count: 4 };
+        assert_eq!(err.to_string(), "4 items in the overview need attention");
         assert_eq!(err.exit_code(), ExitCode::FAILURE);
     }
 
