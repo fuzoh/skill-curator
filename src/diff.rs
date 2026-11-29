@@ -212,7 +212,7 @@ fn unified(old: &str, new: &str, old_label: &str, new_label: &str) -> String {
 
 /// Replaces every control character but tab and newline in `text` with its
 /// `\u{..}` escape, and tells whether any was replaced.
-fn escape_controls(text: &str) -> (String, bool) {
+pub(crate) fn escape_controls(text: &str) -> (String, bool) {
     let mut escaped = false;
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {

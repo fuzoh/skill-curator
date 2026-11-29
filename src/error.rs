@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use crate::collection::CollectionError;
 use crate::install::InstallError;
 use crate::materialize::MaterializeError;
+use crate::update::UpdateError;
 
 /// Failure of a `skill-curator` command after its arguments were accepted.
 #[derive(Debug)]
@@ -26,6 +27,17 @@ pub enum Error {
     Materialize(MaterializeError),
     /// `install` could not run.
     Install(InstallError),
+    /// `check` or `update` could not run.
+    Update(UpdateError),
+    /// The user stopped `update` before every Skill was decided; the Skills
+    /// accepted before stay accepted.
+    Stopped {
+        /// Number of Skills left at their pinned Revision undecided.
+        left: usize,
+    },
+    /// Ctrl-C cannot be handled, so an interrupted `update` could leave a
+    /// Skill half-persisted; `update` does not start.
+    Interrupt(String),
     /// The command finished, but Skills still need the user's attention; each
     /// was reported on standard output.
     Unresolved {
@@ -43,15 +55,23 @@ pub enum Error {
 impl Error {
     /// Process exit code reported for this error.
     ///
-    /// Exit codes: `0` success, `1` command failure or Skills left needing
-    /// attention, `2` usage error reported by the argument parser.
+    /// Exit codes: `0` success, `1` command failure, Skills left needing
+    /// attention, or `update` stopped by the user, `2` usage error reported
+    /// by the argument parser, and `130` ([`crate::update::INTERRUPTED`]) when Ctrl-C ends
+    /// `update`, directly or by ending its agent or editor.
     pub fn exit_code(&self) -> ExitCode {
         match self {
+            Self::Update(UpdateError::Interrupted) => {
+                u8::try_from(crate::update::INTERRUPTED).map_or(ExitCode::FAILURE, ExitCode::from)
+            }
             Self::NotImplemented { .. }
             | Self::Environment { .. }
             | Self::Collection(_)
             | Self::Materialize(_)
             | Self::Install(_)
+            | Self::Update(_)
+            | Self::Stopped { .. }
+            | Self::Interrupt(_)
             | Self::Unresolved { .. }
             | Self::InstallUnresolved { .. } => ExitCode::FAILURE,
         }
@@ -68,6 +88,15 @@ impl fmt::Display for Error {
             Self::Collection(err) => err.fmt(f),
             Self::Materialize(err) => err.fmt(f),
             Self::Install(err) => err.fmt(f),
+            Self::Update(err) => err.fmt(f),
+            Self::Stopped { left } => write!(
+                f,
+                "the update was stopped; {left} Skill(s) left at their pinned Revision"
+            ),
+            Self::Interrupt(err) => write!(
+                f,
+                "cannot handle Ctrl-C ({err}); `update` needs it to persist Skills atomically"
+            ),
             Self::Unresolved { count: 1 } => f.write_str("1 Skill outcome needs attention"),
             Self::Unresolved { count } => write!(f, "{count} Skill outcomes need attention"),
             Self::InstallUnresolved { count: 1 } => {
@@ -87,6 +116,7 @@ impl std::error::Error for Error {
             Self::Collection(err) => Some(err),
             Self::Materialize(err) => Some(err),
             Self::Install(err) => Some(err),
+            Self::Update(err) => Some(err),
             _ => None,
         }
     }
@@ -101,6 +131,12 @@ impl From<CollectionError> for Error {
 impl From<InstallError> for Error {
     fn from(err: InstallError) -> Self {
         Self::Install(err)
+    }
+}
+
+impl From<UpdateError> for Error {
+    fn from(err: UpdateError) -> Self {
+        Self::Update(err)
     }
 }
 
@@ -147,5 +183,15 @@ mod tests {
             "2 paths in Destinations need attention; they were left untouched"
         );
         assert_eq!(err.exit_code(), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn an_update_interrupted_by_ctrl_c_exits_like_ctrl_c() {
+        let err = Error::Update(UpdateError::Interrupted);
+        assert_eq!(err.exit_code(), ExitCode::from(130));
+        assert_eq!(
+            Error::Update(UpdateError::Terminal(std::io::Error::other("closed"))).exit_code(),
+            ExitCode::FAILURE
+        );
     }
 }

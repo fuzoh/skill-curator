@@ -92,6 +92,29 @@ impl Staging {
     /// Returns [`RewriteError::Staging`] or [`RewriteError::View`] when a
     /// file or directory cannot be written.
     pub fn create(job: Job, root: &Path) -> Result<Self, RewriteError> {
+        let staging = Self::empty(&job, root)?;
+        staging.populate(&job)?;
+        Ok(staging)
+    }
+
+    /// Prepares a new staging directory in `root` holding only `output/`,
+    /// pre-populated with `proposal`, so the user can edit a proposed Skill
+    /// of `job` by hand. [`Staging::collect`] then validates and diffs it
+    /// against the `accepted_local` of `job`, with the D1 rules of `job`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RewriteError::Staging`] or [`RewriteError::View`] when a
+    /// file or directory cannot be written.
+    pub fn for_edit(job: &Job, proposal: &SkillTree, root: &Path) -> Result<Self, RewriteError> {
+        let staging = Self::empty(job, root)?;
+        proposal.write_new(&staging.output_dir())?;
+        Ok(staging)
+    }
+
+    /// A new, empty staging directory for `job` in `root`, created private
+    /// to the user with its missing parents.
+    fn empty(job: &Job, root: &Path) -> Result<Self, RewriteError> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(STAGING_ROOT_MODE)
@@ -101,14 +124,12 @@ impl Staging {
             .prefix(STAGING_PREFIX)
             .tempdir_in(root)
             .map_err(staging_error(root))?;
-        let staging = Self {
+        Ok(Self {
             dir,
             skill: job.skill.clone(),
             current: job.current.clone(),
             frontmatter: job.frontmatter.clone(),
-        };
-        staging.populate(&job)?;
-        Ok(staging)
+        })
     }
 
     fn populate(&self, job: &Job) -> Result<(), RewriteError> {
@@ -422,6 +443,43 @@ mod tests {
         drop(second);
         assert!(!path.exists());
         assert!(root.is_dir());
+    }
+
+    #[test]
+    fn edit_staging_holds_only_the_proposal_and_diffs_against_the_accepted_skill() {
+        let current = tree(&[("SKILL.md", "---\nname: grill\n---\nOld\n")]);
+        let proposal = tree(&[
+            ("SKILL.md", "---\nname: grill\n---\nNew\n"),
+            ("notes.md", "n\n"),
+        ]);
+        let job = job(
+            Inputs::Adaptation {
+                base: None,
+                upstream: current.clone(),
+            },
+            Some(current),
+        );
+        let root = staging_root();
+        let staging = Staging::for_edit(&job, &proposal, root.path()).unwrap();
+        let entries = fs::read_dir(staging.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [OUTPUT_DIR]);
+        assert_eq!(SkillTree::read(&staging.output_dir()).unwrap(), proposal);
+        fs::write(staging.output_dir().join("notes.md"), "edited\n").unwrap();
+        let collected = staging.collect().unwrap();
+        assert_eq!(
+            collected
+                .diff
+                .changes()
+                .map(|(path, change)| format!("{}: {path}", change.as_str()))
+                .collect::<Vec<_>>(),
+            ["modified: SKILL.md", "added: notes.md"]
+        );
+        let path = staging.path().to_path_buf();
+        drop(staging);
+        assert!(!path.exists());
     }
 
     #[test]

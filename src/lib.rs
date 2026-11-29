@@ -15,5 +15,6 @@ pub mod materialize;
 pub mod rewrite;
 pub mod safety;
 pub mod source;
+pub mod update;
 
 pub use error::Error;

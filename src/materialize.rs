@@ -34,7 +34,7 @@ use std::path::PathBuf;
 
 use crate::adaptation::files::{FileFilter, FilesError};
 use crate::adaptation::frontmatter::{FrontmatterError, apply_rules, replay_rules};
-use crate::adaptation::{AdaptationError, Rules, SkillTree, det};
+use crate::adaptation::{AdaptationError, Rules, SkillTree, SwappedDir, det};
 use crate::collection::lock::{AppliedInputs, Lock, LockedSkill, Provenance, Revision};
 use crate::collection::manifest::{FrontmatterRules, Skill, Source};
 use crate::collection::{
@@ -840,27 +840,43 @@ impl Run<'_> {
         Ok(SkillTree::read(extracted.path())?)
     }
 
-    /// Replaces `skills/<name>/` with `tree`: writes it into a staging
-    /// directory inside `skills/`, then swaps it into place, so a failure
-    /// never leaves a half-written Skill.
+    /// Replaces `skills/<name>/` with `tree`; see [`swap_skill`].
     fn replace_skill(&self, name: &Name, tree: &SkillTree) -> Result<(), MaterializeError> {
-        let root = self.collection.root();
-        let skills = root.join(SKILLS_DIR);
-        match inspect(root, &[SKILLS_DIR])? {
-            Entry::Dir => {}
-            Entry::Missing => {
-                fs::create_dir(&skills).map_err(|source| MaterializeError::Write {
-                    path: skills.clone(),
-                    source,
-                })?;
-            }
-            Entry::Symlink(_) | Entry::File | Entry::Other => {
-                return Err(MaterializeError::SkillsDir { path: skills });
-            }
-        }
-        tree.replace(&self.collection.skill_dir(name), STAGING_PREFIX)?;
+        swap_skill(self.collection, name, tree)?.commit();
         Ok(())
     }
+}
+
+/// Swaps `skills/<name>/` of `collection` for `tree`, creating `skills/`
+/// when missing; see [`SkillTree::swap`]. The previous files stay aside
+/// until the returned swap is committed or rolled back.
+///
+/// # Errors
+///
+/// Returns a [`MaterializeError`] when `skills/` is a symbolic link or not a
+/// directory, or when a file cannot be written or moved; the previous Skill
+/// is then in place again, or kept aside as
+/// [`AdaptationError::Restore`] says.
+pub(crate) fn swap_skill(
+    collection: &Collection,
+    name: &Name,
+    tree: &SkillTree,
+) -> Result<SwappedDir, MaterializeError> {
+    let root = collection.root();
+    let skills = root.join(SKILLS_DIR);
+    match inspect(root, &[SKILLS_DIR])? {
+        Entry::Dir => {}
+        Entry::Missing => {
+            fs::create_dir(&skills).map_err(|source| MaterializeError::Write {
+                path: skills.clone(),
+                source,
+            })?;
+        }
+        Entry::Symlink(_) | Entry::File | Entry::Other => {
+            return Err(MaterializeError::SkillsDir { path: skills });
+        }
+    }
+    Ok(tree.swap(&collection.skill_dir(name), STAGING_PREFIX)?)
 }
 
 /// Replays a D1 change onto an accepted Composition; it has no single

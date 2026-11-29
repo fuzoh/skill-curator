@@ -3,19 +3,21 @@
 //! Parsing stays thin; each command delegates to library modules that own the
 //! behaviour.
 
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
 use crate::Error;
-use crate::collection::Collection;
 use crate::collection::machine::default_machine_config_path;
+use crate::collection::{Collection, load_machine_config};
 use crate::install::{self, state::default_state_path};
 use crate::materialize::{self, Options};
-use crate::rewrite::Agent;
+use crate::rewrite::{Agent, Editor, Runner, Staging};
 use crate::safety::{HomeDir, Name, PathError};
 use crate::source::{Git, SourceCache};
+use crate::update::{self, AgentRewrite, Gate, Selection, Session};
 
 /// Download, adapt, and maintain third-party agent Skills in a user-owned
 /// Collection.
@@ -42,7 +44,7 @@ pub enum Command {
     /// Report Collection drift, Destination drift, and known upstream updates.
     Status,
     /// Fetch Sources and classify upstream changes without modifying any state.
-    Check,
+    Check(SelectArgs),
     /// Move Skills to new Revisions, reviewing agent-assisted changes one Skill
     /// at a time.
     Update(UpdateArgs),
@@ -86,12 +88,40 @@ pub struct MaterializeArgs {
     pub reset: Vec<Name>,
 }
 
+/// The Skills `check` and `update` work on; all upstream Skills by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct SelectArgs {
+    /// Only Skills taking content from Source SOURCE (repeatable)
+    #[arg(long = "source", value_name = "SOURCE", value_parser = parse_name)]
+    pub sources: Vec<Name>,
+    /// Only Skill SKILL (repeatable)
+    #[arg(long = "skill", value_name = "SKILL", value_parser = parse_name)]
+    pub skills: Vec<Name>,
+}
+
+impl SelectArgs {
+    /// The selection these options make.
+    #[must_use]
+    pub fn selection(&self) -> Selection {
+        Selection {
+            sources: self.sources.clone(),
+            skills: self.skills.clone(),
+        }
+    }
+}
+
 /// Options of `update`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
 pub struct UpdateArgs {
     /// Who performs agent-assisted rewrites.
     #[command(flatten)]
     pub agent: AgentArgs,
+    /// Fetch and classify like `check`, without changing anything
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Which Skills to update.
+    #[command(flatten)]
+    pub select: SelectArgs,
 }
 
 /// Choice of the agent that performs agent-assisted rewrites. Without a
@@ -131,7 +161,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Status => "status",
-            Self::Check => "check",
+            Self::Check(_) => "check",
             Self::Update(_) => "update",
             Self::Materialize(_) => "materialize",
             Self::Install(_) => "install",
@@ -150,6 +180,9 @@ pub fn run(cli: &Cli) -> Result<(), Error> {
     match &cli.command {
         Command::Materialize(args) => run_materialize(cli, args),
         Command::Install(args) => run_install(cli, *args),
+        Command::Check(args) => run_check(cli, args),
+        Command::Update(args) if args.dry_run => run_check(cli, &args.select),
+        Command::Update(args) => run_update(cli, args),
         command => Err(Error::NotImplemented {
             command: command.name(),
         }),
@@ -158,7 +191,7 @@ pub fn run(cli: &Cli) -> Result<(), Error> {
 
 fn run_materialize(cli: &Cli, args: &MaterializeArgs) -> Result<(), Error> {
     let root = collection_root(cli)?;
-    let cache = source_cache()?;
+    let cache = source_cache(&home_dir("locates the Source cache")?);
     let collection = Collection::load(&root)?;
     let options = Options {
         accept: args.accept.clone(),
@@ -218,6 +251,81 @@ fn run_install(cli: &Cli, args: InstallArgs) -> Result<(), Error> {
     }
 }
 
+fn run_check(cli: &Cli, args: &SelectArgs) -> Result<(), Error> {
+    let root = collection_root(cli)?;
+    let cache = source_cache(&home_dir("locates the Source cache")?);
+    let collection = Collection::load(&root)?;
+    let plan = update::check(&collection, &cache, &args.selection())?;
+    let stdout = io::stdout();
+    plan.write_table(&mut stdout.lock())
+        .map_err(update::UpdateError::Terminal)?;
+    match plan.pending() {
+        0 => Ok(()),
+        count => Err(Error::Unresolved { count }),
+    }
+}
+
+fn run_update(cli: &Cli, args: &UpdateArgs) -> Result<(), Error> {
+    let root = collection_root(cli)?;
+    let home = home_dir("locates the Source cache")?;
+    let cache = source_cache(&home);
+    let collection = Collection::load(&root)?;
+    let machine_config = cli.machine_config.clone().or_else(|| {
+        default_machine_config_path(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            Some(home.as_path().as_os_str()),
+        )
+    });
+    let configured = match machine_config {
+        Some(path) => load_machine_config(&path)?.agent,
+        None => None,
+    };
+    let runner = Runner::new(Agent::select(args.agent.choice(), configured));
+    let staging_root = Staging::default_root(std::env::var_os("XDG_CACHE_HOME").as_deref(), &home);
+    let gate = Gate::default();
+    gate.exit_on_interrupt()
+        .map_err(|err| Error::Interrupt(err.to_string()))?;
+
+    let plan = update::check(&collection, &cache, &args.select.selection())?;
+    let mut rewriter = AgentRewrite {
+        runner: &runner,
+        staging_root: &staging_root,
+    };
+    let stdin = io::stdin();
+    let mut terminal_in = stdin.lock();
+    let stdout = io::stdout();
+    let mut terminal_out = stdout.lock();
+    let mut session = Session {
+        rewriter: &mut rewriter,
+        editor: Editor::from_env(
+            std::env::var_os("VISUAL").as_deref(),
+            std::env::var_os("EDITOR").as_deref(),
+        ),
+        staging_root: &staging_root,
+        terminal_in: &mut terminal_in,
+        terminal_out: &mut terminal_out,
+        gate,
+    };
+    let report = update::update(&collection, plan, &mut session)?;
+    drop(session);
+    if !report.skills.is_empty() {
+        writeln!(terminal_out).map_err(update::UpdateError::Terminal)?;
+    }
+    for (name, outcome) in &report.skills {
+        writeln!(terminal_out, "{}", outcome.describe(name))
+            .map_err(update::UpdateError::Terminal)?;
+    }
+    if report.stopped {
+        return Err(Error::Stopped {
+            left: report.not_reached(),
+        });
+    }
+    match report.unresolved() {
+        0 => Ok(()),
+        count => Err(Error::Unresolved { count }),
+    }
+}
+
 /// The Collection directory: `--collection`, or the working directory.
 fn collection_root(cli: &Cli) -> Result<PathBuf, Error> {
     match &cli.collection {
@@ -242,10 +350,9 @@ fn home_dir(purpose: &str) -> Result<HomeDir, Error> {
 }
 
 /// The Source cache under `$XDG_CACHE_HOME`, or `~/.cache`.
-fn source_cache() -> Result<SourceCache, Error> {
-    let home = home_dir("locates the Source cache")?;
-    let root = SourceCache::default_root(std::env::var_os("XDG_CACHE_HOME").as_deref(), &home);
-    Ok(SourceCache::new(root, Git::system()))
+fn source_cache(home: &HomeDir) -> SourceCache {
+    let root = SourceCache::default_root(std::env::var_os("XDG_CACHE_HOME").as_deref(), home);
+    SourceCache::new(root, Git::system())
 }
 
 /// Process entry point: parses `std::env::args`, runs the command, and maps
@@ -297,7 +404,7 @@ mod tests {
             .collect::<Vec<_>>();
         let named = [
             Command::Status,
-            Command::Check,
+            Command::Check(SelectArgs::default()),
             Command::Update(UpdateArgs::default()),
             Command::Materialize(MaterializeArgs::default()),
             Command::Install(InstallArgs::default()),
@@ -367,6 +474,48 @@ mod tests {
                 ..InstallArgs::default()
             })
         );
+    }
+
+    #[test]
+    fn check_and_update_select_sources_and_skills() {
+        let name = |raw| Name::new(raw).unwrap();
+        let cli = Cli::try_parse_from([
+            "skill-curator",
+            "check",
+            "--source",
+            "upstream",
+            "--skill",
+            "grilling",
+            "--source",
+            "other",
+        ])
+        .unwrap();
+        let Command::Check(select) = cli.command else {
+            panic!("not check");
+        };
+        assert_eq!(
+            select.selection(),
+            Selection {
+                sources: vec![name("upstream"), name("other")],
+                skills: vec![name("grilling")],
+            }
+        );
+        let cli = Cli::try_parse_from([
+            "skill-curator",
+            "update",
+            "--dry-run",
+            "--skill",
+            "tdd",
+            "--manual",
+        ])
+        .unwrap();
+        let Command::Update(update) = cli.command else {
+            panic!("not update");
+        };
+        assert!(update.dry_run);
+        assert_eq!(update.agent.choice(), Some(Agent::Manual));
+        assert_eq!(update.select.selection().skills, vec![name("tdd")]);
+        assert!(Cli::try_parse_from(["skill-curator", "check", "--skill", "a/b"]).is_err());
     }
 
     #[test]

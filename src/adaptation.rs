@@ -370,12 +370,24 @@ impl SkillTree {
         )
     }
 
-    /// Replaces the directory `dir` with this tree, or creates it: writes
-    /// the tree into a staging directory next to `dir`, named with
-    /// `staging_prefix`, then swaps it into place, so a failure never leaves
-    /// a half-written directory. Whatever `dir` held before, including a
-    /// symbolic link or a file, is moved aside and deleted, never followed.
-    /// `dir`'s parent must exist.
+    /// Replaces the directory `dir` with this tree, or creates it, as
+    /// [`SkillTree::swap`] does, and deletes the previous content at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`SkillTree::swap`].
+    pub fn replace(&self, dir: &Path, staging_prefix: &str) -> Result<(), AdaptationError> {
+        self.swap(dir, staging_prefix)?.commit();
+        Ok(())
+    }
+
+    /// Swaps the directory `dir` for this tree, or creates it: writes the
+    /// tree into a staging directory next to `dir`, named with
+    /// `staging_prefix`, moves the previous content aside, then moves the
+    /// tree into place, so a failure never leaves a half-written directory.
+    /// Whatever `dir` held before, including a symbolic link or a file, is
+    /// moved aside, never followed, and kept until the returned swap is
+    /// committed or rolled back. `dir`'s parent must exist.
     ///
     /// # Errors
     ///
@@ -383,7 +395,7 @@ impl SkillTree {
     /// swapped in, and [`AdaptationError::Restore`] when, after a failed
     /// swap, the previous content cannot be put back either; it is then kept
     /// in the staging directory.
-    pub fn replace(&self, dir: &Path, staging_prefix: &str) -> Result<(), AdaptationError> {
+    pub fn swap(&self, dir: &Path, staging_prefix: &str) -> Result<SwappedDir, AdaptationError> {
         let write_error = |path: &Path| {
             let path = path.to_path_buf();
             move |source| AdaptationError::Write { path, source }
@@ -417,7 +429,62 @@ impl SkillTree {
             }
             return Err(write_error(dir)(err));
         }
-        drop(staging);
+        Ok(SwappedDir {
+            staging,
+            target: dir.to_path_buf(),
+            had_old,
+        })
+    }
+}
+
+/// A directory swapped for a [`SkillTree`], whose previous content is kept
+/// aside until the swap is committed or rolled back.
+#[derive(Debug)]
+#[must_use = "a swap keeps the previous content until committed or rolled back"]
+pub struct SwappedDir {
+    staging: tempfile::TempDir,
+    target: PathBuf,
+    had_old: bool,
+}
+
+impl SwappedDir {
+    /// Keeps the new content and deletes the previous one.
+    pub fn commit(self) {
+        drop(self.staging);
+    }
+
+    /// Puts the previous content back, or removes the new content when the
+    /// directory did not exist, and deletes the new content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdaptationError::Restore`] when the previous content cannot
+    /// be put back; it is then kept in the staging directory, which is not
+    /// deleted. Returns [`AdaptationError::Write`] when there was no previous
+    /// content and the new one cannot be moved away.
+    pub fn rollback(self) -> Result<(), AdaptationError> {
+        let rejected = self.staging.path().join("rejected");
+        let restore_error =
+            |staging: tempfile::TempDir, target: PathBuf, source| AdaptationError::Restore {
+                path: target,
+                kept: staging.keep().join("old"),
+                source,
+            };
+        if let Err(err) = fs::rename(&self.target, &rejected) {
+            if !self.had_old {
+                return Err(AdaptationError::Write {
+                    path: self.target,
+                    source: err,
+                });
+            }
+            return Err(restore_error(self.staging, self.target, err));
+        }
+        if self.had_old
+            && let Err(err) = fs::rename(self.staging.path().join("old"), &self.target)
+        {
+            return Err(restore_error(self.staging, self.target, err));
+        }
+        drop(self.staging);
         Ok(())
     }
 }
@@ -623,6 +690,40 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
         assert_eq!(names, ["skill"]);
+    }
+
+    #[test]
+    fn a_rolled_back_swap_restores_what_was_there() {
+        let dir = upstream();
+        let tree = SkillTree::read(dir.path()).unwrap();
+        let out = TempDir::new().unwrap();
+        let names = || {
+            fs::read_dir(out.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>()
+        };
+
+        // A directory that did not exist is removed again.
+        let skill = out.path().join("skill");
+        let swapped = tree.swap(&skill, ".staging-").unwrap();
+        assert_eq!(SkillTree::read(&skill).unwrap(), tree);
+        swapped.rollback().unwrap();
+        assert!(names().is_empty());
+
+        // A previous directory is put back as it was.
+        write(&skill, "mine.md", "mine");
+        let before = SkillTree::read(&skill).unwrap();
+        let swapped = tree.swap(&skill, ".staging-").unwrap();
+        assert_eq!(SkillTree::read(&skill).unwrap(), tree);
+        swapped.rollback().unwrap();
+        assert_eq!(SkillTree::read(&skill).unwrap(), before);
+        assert_eq!(names(), ["skill"]);
+
+        // A committed swap keeps the new tree and deletes the previous one.
+        tree.swap(&skill, ".staging-").unwrap().commit();
+        assert_eq!(SkillTree::read(&skill).unwrap(), tree);
+        assert_eq!(names(), ["skill"]);
     }
 
     #[test]
