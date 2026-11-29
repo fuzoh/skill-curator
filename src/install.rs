@@ -22,12 +22,20 @@
 //! - a managed Skill that is no longer declared, or a managed location of a
 //!   Destination that is no longer enabled or has moved, is **pruned**.
 //!
+//! Locations are also compared once the symbolic links among their ancestors
+//! are [resolved](resolve): no location may resolve into the Collection or
+//! into another enabled Destination's location, and a recorded location that
+//! resolves to one an enabled Destination writes (the same directory spelled
+//! another way, such as through a linked `~/.claude`) is taken over under the
+//! new spelling instead of being pruned.
+//!
 //! All writes go through a staging entry next to the location and a rename, so
 //! a failure never leaves a half-written Skill or file. Nothing is written in
 //! a dry run ([`Options::dry_run`]), not even the state.
 
 pub mod fragments;
 pub mod harness;
+pub mod resolve;
 pub mod state;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +79,20 @@ pub enum InstallError {
         /// The Destination.
         destination: Name,
     },
+    /// The state file path has a `..` component or cannot be resolved.
+    StatePath {
+        /// State file.
+        state: PathBuf,
+        /// Why.
+        reason: String,
+    },
+    /// The Collection root cannot be resolved.
+    CollectionRoot {
+        /// The Collection root.
+        root: PathBuf,
+        /// Underlying error.
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for InstallError {
@@ -82,6 +104,16 @@ impl fmt::Display for InstallError {
                 "the install state {} would be written inside Destination `{destination}`, where harnesses read it; point `XDG_STATE_HOME` elsewhere",
                 state.display()
             ),
+            Self::StatePath { state, reason } => write!(
+                f,
+                "cannot use {} for the install state: {reason}; point `XDG_STATE_HOME` elsewhere",
+                state.display()
+            ),
+            Self::CollectionRoot { root, source } => write!(
+                f,
+                "cannot resolve the Collection root {}: {source}",
+                root.display()
+            ),
         }
     }
 }
@@ -90,7 +122,8 @@ impl std::error::Error for InstallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::State(err) => Some(err),
-            Self::StateInDestination { .. } => None,
+            Self::CollectionRoot { source, .. } => Some(source),
+            Self::StateInDestination { .. } | Self::StatePath { .. } => None,
         }
     }
 }
@@ -247,7 +280,7 @@ impl Item {
                 }
             ),
             Outcome::Removed { forced } => format!(
-                "{} {location}, which is no longer declared there{}",
+                "{} {location}, which skill-curator no longer installs there{}",
                 verb("removed", "would remove"),
                 if *forced {
                     ", deleting its manual edits (--force)"
@@ -370,30 +403,40 @@ impl Report {
 ///
 /// # Errors
 ///
-/// Returns an [`InstallError`] when the state file lies inside an enabled
-/// Destination, or cannot be read or written. Problems with single locations
-/// are reported as pending [`Outcome`]s instead, after every other location is
-/// processed.
+/// Returns an [`InstallError`] when the Collection root cannot be resolved,
+/// or when the state file path has a `..` component, lies inside an enabled
+/// Destination (as written or once symbolic links are resolved), or cannot
+/// be read or written. Problems with single locations are reported as
+/// pending [`Outcome`]s instead, after every other location is processed.
 pub fn install(
     collection: &Collection,
     destinations: &[ResolvedDestination],
     state_path: &Path,
     options: Options,
 ) -> Result<Report, InstallError> {
-    check_state_path(state_path, destinations)?;
+    let enabled = destinations
+        .iter()
+        .filter(|destination| destination.enabled)
+        .collect::<Vec<_>>();
+    let layout = Layout::new(collection.root(), &enabled)?;
+    layout.check_state_path(state_path)?;
     let mut state = InstallState::load(state_path)?;
+    if layout.adopt(&mut state) && !options.dry_run {
+        state.save(state_path)?;
+    }
     let mut report = Report {
         dry_run: options.dry_run,
         ..Report::default()
     };
     let (steps, warnings) = Planner {
         collection,
+        layout: &layout,
         state: &state,
         force: options.force,
         steps: Vec::new(),
         warnings: Vec::new(),
     }
-    .plan(destinations);
+    .plan(&enabled);
     report.warnings = warnings;
     for step in steps {
         let outcome = if options.dry_run {
@@ -410,24 +453,174 @@ pub fn install(
     Ok(report)
 }
 
-fn check_state_path(
-    state_path: &Path,
-    destinations: &[ResolvedDestination],
-) -> Result<(), InstallError> {
-    for destination in destinations.iter().filter(|d| d.enabled) {
-        let inside_skills = state_path.starts_with(&destination.skills_dir);
-        let is_instructions = destination
-            .instructions
-            .as_ref()
-            .is_some_and(|instructions| state_path.starts_with(&instructions.file));
-        if inside_skills || is_instructions {
-            return Err(InstallError::StateInDestination {
-                state: state_path.to_path_buf(),
-                destination: destination.name.clone(),
-            });
+/// [`Written::what`] of a Skills directory.
+const SKILLS_DIRECTORY: &str = "Skills directory";
+/// [`Written::what`] of a global instruction file.
+const INSTRUCTION_FILE: &str = "instruction file";
+
+/// A location an enabled Destination writes, and where it lies on disk.
+struct Written {
+    destination: Name,
+    what: &'static str,
+    path: PathBuf,
+    resolved: Result<PathBuf, String>,
+}
+
+/// Where the locations of a run lie once the symbolic links among their
+/// ancestors are resolved.
+struct Layout {
+    /// The canonical Collection root.
+    collection: PathBuf,
+    /// Every location written by an enabled Destination.
+    written: Vec<Written>,
+}
+
+impl Layout {
+    fn new(collection: &Path, enabled: &[&ResolvedDestination]) -> Result<Self, InstallError> {
+        let collection =
+            fs::canonicalize(collection).map_err(|source| InstallError::CollectionRoot {
+                root: collection.to_path_buf(),
+                source,
+            })?;
+        let mut written = Vec::new();
+        for destination in enabled {
+            let instruction_file = destination
+                .instructions
+                .as_ref()
+                .map(|instructions| (INSTRUCTION_FILE, &instructions.file));
+            for (what, path) in [(SKILLS_DIRECTORY, &destination.skills_dir)]
+                .into_iter()
+                .chain(instruction_file)
+            {
+                written.push(Written {
+                    destination: destination.name.clone(),
+                    what,
+                    path: path.clone(),
+                    resolved: resolve::resolve(path).map_err(|err| err.to_string()),
+                });
+            }
         }
+        Ok(Self {
+            collection,
+            written,
+        })
     }
-    Ok(())
+
+    /// Why `install` may not write at `path`, a location of an enabled
+    /// Destination, if it may not: `path` cannot be resolved, or resolves
+    /// into the Collection or into another location written in this run.
+    fn problem(&self, path: &Path) -> Option<String> {
+        let entry = self.written.iter().find(|written| written.path == path)?;
+        let resolved = match &entry.resolved {
+            Ok(resolved) => resolved,
+            Err(reason) => return Some(format!("cannot resolve it: {reason}")),
+        };
+        if let Some(problem) = self.collection_problem(resolved) {
+            return Some(problem);
+        }
+        self.written.iter().find_map(|other| {
+            let other_resolved = other.resolved.as_ref().ok()?;
+            if other.path == path {
+                return None;
+            }
+            let relation = resolve::relation(resolved, other_resolved)?;
+            let other_location = format!(
+                "the {} {} of enabled Destination `{}`",
+                other.what,
+                other.path.display(),
+                other.destination
+            );
+            let clash = if relation == "is" {
+                format!("as does {other_location}")
+            } else {
+                format!(
+                    "which {relation} {}, where {other_location} resolves",
+                    other_resolved.display()
+                )
+            };
+            Some(format!(
+                "it resolves to {}, {clash}; give each enabled Destination its own paths, none inside another",
+                resolved.display()
+            ))
+        })
+    }
+
+    /// Why `install` may not prune at the recorded location `path`, if it
+    /// may not: it resolves into the Collection. A path that cannot be
+    /// resolved (behind a symbolic link to nothing, for example) cannot be
+    /// reached either, so pruning it finds nothing to delete.
+    fn stale_problem(&self, path: &Path) -> Option<String> {
+        let resolved = resolve::resolve(path).ok()?;
+        self.collection_problem(&resolved)
+    }
+
+    fn collection_problem(&self, resolved: &Path) -> Option<String> {
+        let relation = resolve::relation(resolved, &self.collection)?;
+        Some(format!(
+            "it resolves to {}, which {relation} the Collection root {}; skill-curator never writes into the Collection; change the symbolic link or the Destination's path",
+            resolved.display(),
+            self.collection.display()
+        ))
+    }
+
+    /// Refuses a state file that has a `..` component or lies inside an
+    /// enabled Destination, as written or once symbolic links are resolved.
+    fn check_state_path(&self, state_path: &Path) -> Result<(), InstallError> {
+        let resolved = resolve::resolve(state_path).map_err(|err| InstallError::StatePath {
+            state: state_path.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+        for written in &self.written {
+            let inside = state_path.starts_with(&written.path)
+                || written
+                    .resolved
+                    .as_ref()
+                    .is_ok_and(|location| resolved.starts_with(location));
+            if inside {
+                return Err(InstallError::StateInDestination {
+                    state: state_path.to_path_buf(),
+                    destination: written.destination.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the records of locations no enabled Destination writes as
+    /// spelled, but that resolve to a location one writes, to that
+    /// location's spelling. Returns whether `state` changed.
+    fn adopt(&self, state: &mut InstallState) -> bool {
+        let written_at = |path: &Path, what: &str| {
+            let resolved = resolve::resolve(path).ok()?;
+            self.written
+                .iter()
+                .find(|written| written.what == what && written.resolved.as_ref() == Ok(&resolved))
+                .map(|written| written.path.clone())
+        };
+        let is_written = |path: &Path| self.written.iter().any(|written| written.path == path);
+        let mut changed = false;
+        let dirs = state.skills_dirs.keys().cloned().collect::<Vec<_>>();
+        for dir in dirs {
+            if is_written(&dir) {
+                continue;
+            }
+            if let Some(into) = written_at(&dir, SKILLS_DIRECTORY) {
+                state.move_skills_dir(&dir, &into);
+                changed = true;
+            }
+        }
+        let files = state.instruction_files.keys().cloned().collect::<Vec<_>>();
+        for file in files {
+            if is_written(&file) {
+                continue;
+            }
+            if let Some(into) = written_at(&file, INSTRUCTION_FILE) {
+                state.move_instruction_file(&file, &into);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 /// Content to write at a location.
@@ -627,6 +820,7 @@ fn accepted_skill(collection: &Collection, name: &Name) -> Result<SkillTree, Str
 
 struct Planner<'a> {
     collection: &'a Collection,
+    layout: &'a Layout,
     state: &'a InstallState,
     force: bool,
     steps: Vec<Step>,
@@ -634,7 +828,7 @@ struct Planner<'a> {
 }
 
 impl Planner<'_> {
-    fn plan(mut self, destinations: &[ResolvedDestination]) -> (Vec<Step>, Vec<Warning>) {
+    fn plan(mut self, enabled: &[&ResolvedDestination]) -> (Vec<Step>, Vec<Warning>) {
         let accepted = accepted_skills(self.collection);
         for (name, result) in &accepted {
             if let Err(reason) = result {
@@ -650,15 +844,11 @@ impl Planner<'_> {
                 });
             }
         }
-        let enabled = destinations
-            .iter()
-            .filter(|destination| destination.enabled)
-            .collect::<Vec<_>>();
-        for destination in &enabled {
+        for destination in enabled {
             self.plan_skills(destination, &accepted);
             self.plan_instructions(destination);
         }
-        self.plan_stale(&enabled);
+        self.plan_stale(enabled);
         (self.steps, self.warnings)
     }
 
@@ -676,7 +866,7 @@ impl Planner<'_> {
         accepted: &BTreeMap<Name, Result<SkillTree, String>>,
     ) {
         let dir = &destination.skills_dir;
-        if let Some(reason) = skills_dir_problem(dir) {
+        if let Some(reason) = skills_dir_problem(dir).or_else(|| self.layout.problem(dir)) {
             self.push(
                 &destination.name,
                 Location::SkillsDir { path: dir.clone() },
@@ -746,6 +936,14 @@ impl Planner<'_> {
         let location = Location::InstructionFile {
             path: instructions.file.clone(),
         };
+        if let Some(reason) = self.layout.problem(&instructions.file) {
+            self.push(
+                &destination.name,
+                location,
+                StepKind::Blocked(Outcome::Failed { reason }),
+            );
+            return;
+        }
         let kind = match fragments::assemble(self.collection.root(), &instructions.fragments) {
             Ok(contents) => {
                 let digest = hash::file_digest(&contents);
@@ -777,7 +975,8 @@ impl Planner<'_> {
             if skills_dirs.contains(dir.as_path()) {
                 continue;
             }
-            if let Some(reason) = skills_dir_problem(dir) {
+            if let Some(reason) = skills_dir_problem(dir).or_else(|| self.layout.stale_problem(dir))
+            {
                 self.push(
                     &managed.destination,
                     Location::SkillsDir { path: dir.clone() },
@@ -798,7 +997,10 @@ impl Planner<'_> {
             if files.contains(path.as_path()) {
                 continue;
             }
-            let kind = plan_removal(&managed.hash, find_file(path), self.force, "contents");
+            let kind = match self.layout.stale_problem(path) {
+                Some(reason) => StepKind::Blocked(Outcome::Failed { reason }),
+                None => plan_removal(&managed.hash, find_file(path), self.force, "contents"),
+            };
             self.push(
                 &managed.destination,
                 Location::InstructionFile { path: path.clone() },
@@ -1146,7 +1348,7 @@ mod tests {
         );
         assert_eq!(
             item(&skill, Outcome::Removed { forced: false }).describe(true),
-            "claude: would remove Skill `grill-me` at /h/.claude/skills/grill-me, which is no longer declared there"
+            "claude: would remove Skill `grill-me` at /h/.claude/skills/grill-me, which skill-curator no longer installs there"
         );
         let edited = item(
             &skill,

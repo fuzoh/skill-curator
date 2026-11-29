@@ -544,7 +544,7 @@ fn skills_removed_from_the_manifest_are_pruned() -> TestResult {
     let out = stdout(&assert);
     assert!(
         out.contains(&format!(
-            "claude: removed Skill `commit` at {}, which is no longer declared there",
+            "claude: removed Skill `commit` at {}, which skill-curator no longer installs there",
             fixture.claude_skills().join("commit").display()
         )),
         "{out}"
@@ -866,5 +866,286 @@ fn the_state_file_may_not_live_inside_a_destination() -> TestResult {
             "would be written inside Destination `claude`",
         ));
     assert!(!fixture.home().join(".claude").exists());
+    Ok(())
+}
+
+#[test]
+fn relocating_a_destination_moves_its_copies() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.install(&[]).success();
+    let old_agents = fixture.home().join(".pi/agent/AGENTS.md");
+    fixture.write_machine(
+        "[destinations.pi]\nskills_dir = '~/pi-skills'\ninstruction_file = '~/pi/AGENTS.md'\n",
+    )?;
+    let assert = fixture.install(&[]).success();
+    let out = stdout(&assert);
+    for (verb, location) in [
+        (
+            "removed",
+            format!(
+                "Skill `grill-me` at {}",
+                fixture.pi_skills().join("grill-me").display()
+            ),
+        ),
+        (
+            "removed",
+            format!(
+                "Skill `commit` at {}",
+                fixture.pi_skills().join("commit").display()
+            ),
+        ),
+        (
+            "removed",
+            format!("the instruction file {}", old_agents.display()),
+        ),
+        (
+            "added",
+            format!(
+                "Skill `grill-me` at {}",
+                fixture.home().join("pi-skills/grill-me").display()
+            ),
+        ),
+        (
+            "added",
+            format!(
+                "the instruction file {}",
+                fixture.home().join("pi/AGENTS.md").display()
+            ),
+        ),
+    ] {
+        assert!(out.contains(&format!("pi: {verb} {location}")), "{out}");
+    }
+    assert!(
+        out.ends_with("3 added, 0 updated, 3 removed, 3 unchanged, 0 needing attention\n"),
+        "{out}"
+    );
+    assert_eq!(
+        entries(&fixture.home().join(".pi"))?,
+        ["agent", "agent/skills"]
+    );
+    assert!(fixture.home().join("pi-skills/commit/SKILL.md").is_file());
+    let state = fs::read_to_string(fixture.state_file())?;
+    assert!(!state.contains(".pi"), "{state}");
+    fixture.install(&[]).success();
+    Ok(())
+}
+
+#[test]
+fn an_instruction_file_no_longer_declared_is_pruned() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.install(&[]).success();
+    fixture.write_manifest(&MANIFEST.replace(
+        "instructions = { file = \"~/.claude/CLAUDE.md\", fragments = [\"fragments/git.md\", \"fragments/claude.md\"] }\n",
+        "",
+    ))?;
+    let assert = fixture.install(&[]).success();
+    let out = stdout(&assert);
+    assert!(
+        out.contains(&format!(
+            "claude: removed the instruction file {}, which skill-curator no longer installs there",
+            fixture.claude_md().display()
+        )),
+        "{out}"
+    );
+    assert!(!fixture.claude_md().exists());
+    assert!(fixture.claude_skills().join("grill-me").is_dir());
+    assert!(fixture.home().join(".pi/agent/AGENTS.md").is_file());
+    Ok(())
+}
+
+#[test]
+fn another_spelling_of_the_same_destination_takes_over_its_copies() -> TestResult {
+    let fixture = Fixture::new()?;
+    // A dotfiles setup: `~/.claude` is a symbolic link.
+    let real = fixture.home().join("real-claude");
+    fs::create_dir(&real)?;
+    symlink(&real, fixture.home().join(".claude"))?;
+    fixture.install(&[]).success();
+    let before = entries(&real)?;
+    assert_eq!(before.len(), 8, "{before:?}");
+
+    // The same directory and file, spelled without the link.
+    fixture.write_machine(
+        "[destinations.claude]\nskills_dir = '~/real-claude/skills'\ninstruction_file = '~/real-claude/CLAUDE.md'\n",
+    )?;
+    for args in [&["--dry-run"][..], &[][..]] {
+        let assert = fixture.install(args).success();
+        let out = stdout(&assert);
+        assert!(
+            out.starts_with("0 added, 0 updated, 0 removed, 6 unchanged, 0 needing attention"),
+            "{out}"
+        );
+        assert_eq!(entries(&real)?, before);
+    }
+    let state = fs::read_to_string(fixture.state_file())?;
+    assert!(
+        state.contains(&real.join("skills").display().to_string()),
+        "{state}"
+    );
+    assert!(!state.contains(".claude"), "{state}");
+
+    // And back again.
+    fixture.write_machine("")?;
+    let assert = fixture.install(&[]).success();
+    assert!(
+        stdout(&assert).starts_with("0 added, 0 updated, 0 removed, 6 unchanged"),
+        "{}",
+        stdout(&assert)
+    );
+    assert_eq!(entries(&real)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_symlinked_ancestor_may_not_lead_into_the_collection() -> TestResult {
+    let fixture = Fixture::new()?;
+    let inside = fixture.collection().join("pi-agent");
+    fs::create_dir(&inside)?;
+    fs::create_dir(fixture.home().join(".pi"))?;
+    symlink(&inside, fixture.home().join(".pi/agent"))?;
+    let root = fs::canonicalize(fixture.collection())?;
+    let assert = fixture.install(&[]).code(FAILURE);
+    let out = stdout(&assert);
+    for location in [
+        format!("the Skills directory {}", fixture.pi_skills().display()),
+        format!(
+            "the instruction file {}",
+            fixture.home().join(".pi/agent/AGENTS.md").display()
+        ),
+    ] {
+        assert!(
+            out.contains(&format!("pi: {location}: failed: it resolves to ")),
+            "{out}"
+        );
+    }
+    assert!(
+        out.contains(&format!(
+            "which is inside the Collection root {}; skill-curator never writes into the Collection",
+            root.display()
+        )),
+        "{out}"
+    );
+    assert_eq!(entries(&inside)?, Vec::<String>::new());
+    // Other Destinations are installed.
+    assert!(fixture.claude_skills().join("grill-me").is_dir());
+    Ok(())
+}
+
+#[test]
+fn copies_reached_through_the_collection_are_not_pruned() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.install(&[]).success();
+    // The pi tree moves into the Collection and is linked back.
+    let inside = fixture.collection().join("pi-agent");
+    fs::rename(fixture.home().join(".pi/agent"), &inside)?;
+    symlink(&inside, fixture.home().join(".pi/agent"))?;
+    let before = entries(&inside)?;
+    fixture.write_machine("[destinations.pi]\nenabled = false\n")?;
+    let assert = fixture.install(&["--force"]).code(FAILURE);
+    let out = stdout(&assert);
+    assert!(
+        out.contains(&format!(
+            "pi: the Skills directory {}: failed: it resolves to ",
+            fixture.pi_skills().display()
+        )),
+        "{out}"
+    );
+    assert!(out.contains("pi: the instruction file "), "{out}");
+    assert!(!out.contains("pi: removed"), "{out}");
+    assert!(out.contains(" 0 removed, "), "{out}");
+    assert_eq!(entries(&inside)?, before);
+    Ok(())
+}
+
+#[test]
+fn destinations_may_not_resolve_into_one_another() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::create_dir_all(fixture.claude_skills())?;
+    symlink(
+        fixture.home().join(".claude"),
+        fixture.home().join(".agents"),
+    )?;
+    fixture.write_machine("[destinations.codex]\nenabled = true\n")?;
+    let assert = fixture.install(&[]).code(FAILURE);
+    let out = stdout(&assert);
+    let resolved = fs::canonicalize(fixture.claude_skills())?;
+    for (destination, path, other, other_path) in [
+        (
+            "claude",
+            fixture.claude_skills(),
+            "codex",
+            fixture.codex_skills(),
+        ),
+        (
+            "codex",
+            fixture.codex_skills(),
+            "claude",
+            fixture.claude_skills(),
+        ),
+    ] {
+        assert!(
+            out.contains(&format!(
+                "{destination}: the Skills directory {}: failed: it resolves to {}, as does the Skills directory {} of enabled Destination `{other}`; give each enabled Destination its own paths",
+                path.display(),
+                resolved.display(),
+                other_path.display()
+            )),
+            "{out}"
+        );
+    }
+    assert_eq!(entries(&fixture.claude_skills())?, Vec::<String>::new());
+    assert!(fixture.pi_skills().join("grill-me").is_dir());
+    Ok(())
+}
+
+#[test]
+fn the_state_file_may_not_reach_a_destination_through_dot_dot_or_a_link() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::create_dir_all(fixture.claude_skills())?;
+    let traversal = fixture.home().join(".claude/x/../skills");
+    fixture
+        .command(&["install"])
+        .env("XDG_STATE_HOME", &traversal)
+        .assert()
+        .code(FAILURE)
+        .stderr(
+            predicate::str::contains("for the install state: ")
+                .and(predicate::str::contains("without `..` components")),
+        );
+
+    let link = fixture.dir.path().join("state-link");
+    symlink(fixture.claude_skills(), &link)?;
+    fixture
+        .command(&["install"])
+        .env("XDG_STATE_HOME", &link)
+        .assert()
+        .code(FAILURE)
+        .stderr(predicate::str::contains(
+            "would be written inside Destination `claude`",
+        ));
+    assert_eq!(entries(&fixture.claude_skills())?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn copies_behind_a_dangling_link_are_forgotten() -> TestResult {
+    let fixture = Fixture::new()?;
+    let real = fixture.home().join("real-pi");
+    fs::create_dir(&real)?;
+    symlink(&real, fixture.home().join(".pi"))?;
+    fixture.install(&[]).success();
+    fs::remove_dir_all(&real)?;
+    fixture.write_machine("[destinations.pi]\nenabled = false\n")?;
+    let assert = fixture.install(&[]).success();
+    let out = stdout(&assert);
+    assert!(
+        out.contains(&format!(
+            "pi: Skill `grill-me` at {} is already gone; forgot it",
+            fixture.pi_skills().join("grill-me").display()
+        )),
+        "{out}"
+    );
+    let state = fs::read_to_string(fixture.state_file())?;
+    assert!(!state.contains(".pi"), "{state}");
     Ok(())
 }

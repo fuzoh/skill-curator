@@ -300,6 +300,35 @@ impl InstallState {
     pub fn forget_instruction_file(&mut self, path: &Path) {
         self.instruction_files.remove(path);
     }
+
+    /// Moves the Skills recorded under the Skills directory `from` to `into`,
+    /// another spelling of the same directory. A Skill already recorded
+    /// under `into` keeps its record.
+    pub fn move_skills_dir(&mut self, from: &Path, into: &Path) {
+        let Some(moved) = self.skills_dirs.remove(from) else {
+            return;
+        };
+        let kept = self
+            .skills_dirs
+            .entry(into.to_path_buf())
+            .or_insert_with(|| ManagedSkills {
+                destination: moved.destination.clone(),
+                skills: BTreeMap::new(),
+            });
+        for (name, digest) in moved.skills {
+            kept.skills.entry(name).or_insert(digest);
+        }
+    }
+
+    /// Moves the record of the instruction file `from` to `into`, another
+    /// spelling of the same file, unless `into` is already recorded.
+    pub fn move_instruction_file(&mut self, from: &Path, into: &Path) {
+        if let Some(moved) = self.instruction_files.remove(from) {
+            self.instruction_files
+                .entry(into.to_path_buf())
+                .or_insert(moved);
+        }
+    }
 }
 
 /// Whether `path` is absolute, has no `..` component, and is not the root.
@@ -391,6 +420,36 @@ mod tests {
         state.record_instruction_file(&name("shared"), file, file_digest(b""));
         state.forget_instruction_file(file);
         assert_eq!(state, InstallState::default());
+    }
+
+    #[test]
+    fn records_move_to_another_spelling_without_overwriting_newer_ones() {
+        let mut state = InstallState::default();
+        let (old, new) = (Path::new("/h/.claude/skills"), Path::new("/h/real/skills"));
+        state.record_skill(&name("claude"), old, &name("a"), file_digest(b"old a"));
+        state.record_skill(&name("claude"), old, &name("b"), file_digest(b"b"));
+        state.record_skill(&name("claude"), new, &name("a"), file_digest(b"new a"));
+        state.move_skills_dir(old, new);
+        assert!(!state.skills_dirs.contains_key(old));
+        assert_eq!(state.skill(new, &name("a")), Some(&file_digest(b"new a")));
+        assert_eq!(state.skill(new, &name("b")), Some(&file_digest(b"b")));
+        // Moving what is not recorded changes nothing.
+        let before = state.clone();
+        state.move_skills_dir(old, new);
+        assert_eq!(state, before);
+
+        let (old, new) = (
+            Path::new("/h/.claude/CLAUDE.md"),
+            Path::new("/h/real/CLAUDE.md"),
+        );
+        state.record_instruction_file(&name("claude"), old, file_digest(b"old"));
+        state.move_instruction_file(old, new);
+        assert_eq!(state.instruction_file(old), None);
+        assert_eq!(state.instruction_file(new), Some(&file_digest(b"old")));
+        state.record_instruction_file(&name("claude"), old, file_digest(b"older"));
+        state.move_instruction_file(old, new);
+        assert_eq!(state.instruction_file(old), None);
+        assert_eq!(state.instruction_file(new), Some(&file_digest(b"old")));
     }
 
     #[test]
