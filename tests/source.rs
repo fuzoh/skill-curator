@@ -1048,10 +1048,11 @@ fn the_cached_state_compares_pinned_and_fetched_revisions_without_writing() -> T
     let source = upstream.source();
     let skill = path("skills/a")?;
     let root = path(".")?;
+    let url = source.url.clone();
 
     // Never fetched: nothing is created.
     assert_eq!(
-        cache.cached_state(&source_name, &source, &pinned, &skill)?,
+        cache.cached_state(&source_name, &source, &pinned, &url, &skill)?,
         CachedState::NotFetched
     );
     assert!(!cache.root().exists(), "no cache is created");
@@ -1059,7 +1060,7 @@ fn the_cached_state_compares_pinned_and_fetched_revisions_without_writing() -> T
     assert_eq!(cache.fetch(&source_name, &source)?, pinned);
     for upstream_path in [&skill, &root] {
         assert_eq!(
-            cache.cached_state(&source_name, &source, &pinned, upstream_path)?,
+            cache.cached_state(&source_name, &source, &pinned, &url, upstream_path)?,
             CachedState::UpToDate
         );
     }
@@ -1069,19 +1070,19 @@ fn the_cached_state_compares_pinned_and_fetched_revisions_without_writing() -> T
     let other = upstream.commit("other")?;
     // Not fetched yet: the cache still knows only the pinned Revision.
     assert_eq!(
-        cache.cached_state(&source_name, &source, &pinned, &skill)?,
+        cache.cached_state(&source_name, &source, &pinned, &url, &skill)?,
         CachedState::UpToDate
     );
     assert_eq!(cache.fetch(&source_name, &source)?, other);
     assert_eq!(
-        cache.cached_state(&source_name, &source, &pinned, &skill)?,
+        cache.cached_state(&source_name, &source, &pinned, &url, &skill)?,
         CachedState::Fetched {
             candidate: other.clone(),
             change: CachedChange::Unchanged,
         }
     );
     assert_eq!(
-        cache.cached_state(&source_name, &source, &pinned, &root)?,
+        cache.cached_state(&source_name, &source, &pinned, &url, &root)?,
         CachedState::Fetched {
             candidate: other,
             change: CachedChange::Changed,
@@ -1093,7 +1094,7 @@ fn the_cached_state_compares_pinned_and_fetched_revisions_without_writing() -> T
     let changed = upstream.commit("changed")?;
     cache.fetch(&source_name, &source)?;
     assert_eq!(
-        cache.cached_state(&source_name, &source, &pinned, &skill)?,
+        cache.cached_state(&source_name, &source, &pinned, &url, &skill)?,
         CachedState::Fetched {
             candidate: changed.clone(),
             change: CachedChange::Changed,
@@ -1102,7 +1103,7 @@ fn the_cached_state_compares_pinned_and_fetched_revisions_without_writing() -> T
     // A pinned Revision the cache lacks cannot be compared.
     let unknown = Revision::new(&"0".repeat(40))?;
     assert_eq!(
-        cache.cached_state(&source_name, &source, &unknown, &skill)?,
+        cache.cached_state(&source_name, &source, &unknown, &url, &skill)?,
         CachedState::Fetched {
             candidate: changed,
             change: CachedChange::PinnedNotCached,
@@ -1116,7 +1117,7 @@ fn the_cached_state_compares_pinned_and_fetched_revisions_without_writing() -> T
     cache.fetch(&source_name, &source)?;
     for upstream_path in [&skill, &path("skills/gone")?] {
         assert_eq!(
-            cache.cached_state(&source_name, &source, &pinned, upstream_path)?,
+            cache.cached_state(&source_name, &source, &pinned, &url, upstream_path)?,
             CachedState::Fetched {
                 candidate: moved.clone(),
                 change: CachedChange::Missing,
@@ -1128,8 +1129,8 @@ fn the_cached_state_compares_pinned_and_fetched_revisions_without_writing() -> T
     // the Source.
     let before = contents(cache.root())?;
     fs::remove_dir_all(&upstream.repository)?;
-    cache.cached_state(&source_name, &source, &pinned, &skill)?;
-    cache.cached_state(&source_name, &source, &unknown, &root)?;
+    cache.cached_state(&source_name, &source, &pinned, &url, &skill)?;
+    cache.cached_state(&source_name, &source, &unknown, &url, &root)?;
     assert_eq!(contents(cache.root())?, before);
 
     // A Source `git` could misread is refused before `git` runs.
@@ -1138,9 +1139,78 @@ fn the_cached_state_compares_pinned_and_fetched_revisions_without_writing() -> T
         branch: None,
     };
     let err = cache
-        .cached_state(&source_name, &misread, &pinned, &skill)
+        .cached_state(&source_name, &misread, &pinned, &url, &skill)
         .err()
         .ok_or("a misreadable Source was read")?;
     assert!(matches!(err, SourceError::InvalidSource { .. }), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn the_cached_state_follows_a_moved_source_and_reports_an_unusable_cache() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let upstream = sandbox.upstream("upstream")?;
+    upstream.write("skills/a/SKILL.md", "pinned\n")?;
+    let pinned = upstream.commit("pinned")?;
+    let cache = sandbox.cache();
+    let source_name = name("s")?;
+    let old = upstream.source();
+    let skill = path("skills/a")?;
+    cache.fetch(&source_name, &old)?;
+
+    // The Source moved to an unrelated repository holding the same Skill
+    // and a new one: the candidate comes from the new URL, the pinned
+    // Revision from the cache of the old one.
+    let moved = sandbox.upstream("moved")?;
+    moved.write("skills/a/SKILL.md", "pinned\n")?;
+    moved.write("skills/b/SKILL.md", "b\n")?;
+    let candidate = moved.commit("moved")?;
+    let new = moved.source();
+    // Not fetched from the new URL yet.
+    assert_eq!(
+        cache.cached_state(&source_name, &new, &pinned, &old.url, &skill)?,
+        CachedState::NotFetched
+    );
+    assert_eq!(cache.fetch(&source_name, &new)?, candidate);
+    assert_eq!(
+        cache.cached_state(&source_name, &new, &pinned, &old.url, &skill)?,
+        CachedState::Fetched {
+            candidate: candidate.clone(),
+            change: CachedChange::Unchanged,
+        }
+    );
+    assert_eq!(
+        cache.cached_state(&source_name, &new, &pinned, &old.url, &path(".")?)?,
+        CachedState::Fetched {
+            candidate: candidate.clone(),
+            change: CachedChange::Changed,
+        }
+    );
+    // Without the cache of the old URL, nothing holds the pinned Revision.
+    assert_eq!(
+        cache.cached_state(&source_name, &new, &pinned, "file:///elsewhere.git", &skill)?,
+        CachedState::Fetched {
+            candidate,
+            change: CachedChange::PinnedNotCached,
+        }
+    );
+
+    // A cache directory that is not a usable repository is an error, not a
+    // Source that was never fetched.
+    let repositories = fs::read_dir(cache.root().join("sources"))?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<Result<Vec<_>, std::io::Error>>()?;
+    assert_eq!(repositories.len(), 2, "{repositories:?}");
+    for repository in &repositories {
+        fs::remove_dir_all(repository.join("objects"))?;
+        fs::remove_dir_all(repository.join("refs"))?;
+    }
+    for (source, url) in [(&new, &old.url), (&old, &new.url)] {
+        let err = cache
+            .cached_state(&source_name, source, &pinned, url, &skill)
+            .err()
+            .ok_or("an unusable cache was read as a cache")?;
+        assert!(matches!(err, SourceError::Git { .. }), "{err:?}");
+    }
     Ok(())
 }

@@ -598,16 +598,23 @@ fn pinned(collection: &Collection, cache: &SourceCache) -> Vec<Pinned> {
             continue;
         };
         for provenance in &locked.provenance {
-            // The cache is keyed by the URL the Revision was fetched from.
-            let source = Source {
-                url: provenance.url.clone(),
-                branch: None,
-            };
+            // The candidate is read from the cache of the Source as declared
+            // now, like `check` fetches it; the pinned Revision may still be
+            // in the cache of the URL it was fetched from.
+            let source = manifest
+                .sources
+                .get(&provenance.source)
+                .cloned()
+                .unwrap_or_else(|| Source {
+                    url: provenance.url.clone(),
+                    branch: None,
+                });
             let state = cache
                 .cached_state(
                     &provenance.source,
                     &source,
                     &provenance.revision,
+                    &provenance.url,
                     &provenance.upstream_path,
                 )
                 .map_err(|err| err.to_string());

@@ -436,19 +436,25 @@ impl SourceCache {
 
     /// What the cache knows about the upstream Skill `upstream_path` of
     /// Source `name`, pinned at `pinned`, compared with the candidate
-    /// Revision the last fetch brought. Read-only: the Source is never
-    /// contacted and nothing is written to the cache, not even a pin.
+    /// Revision the last fetch of `source` brought. Read-only: the Source is
+    /// never contacted and nothing is written to the cache, not even a pin.
+    ///
+    /// The candidate is read from the cache of `source`, the Source as
+    /// declared now, like [`SourceCache::fetch`] does. The pinned Revision
+    /// is looked up there, then in the cache of `pinned_url`, the URL it was
+    /// fetched from, when the Source has moved since.
     ///
     /// # Errors
     ///
     /// Returns a [`SourceError`] when the Source's URL or branch could be
-    /// misread by `git`, when `git` is missing, or when `git` prints
-    /// something unexpected.
+    /// misread by `git`, when `git` is missing, when a cache directory is not
+    /// a usable repository, or when `git` prints something unexpected.
     pub fn cached_state(
         &self,
         name: &Name,
         source: &Source,
         pinned: &Revision,
+        pinned_url: &str,
         upstream_path: &RelativePath,
     ) -> Result<CachedState, SourceError> {
         check_source(name, source)?;
@@ -462,40 +468,52 @@ impl SourceCache {
         if candidate == *pinned {
             return Ok(CachedState::UpToDate);
         }
-        let change = if self.has_commit(&repository, pinned)? {
-            match (
+        let change = match self.pinned_repository(&repository, name, pinned, pinned_url)? {
+            Some(pinned_repository) => match (
                 self.tree_at(&repository, &candidate, upstream_path)?,
-                self.tree_at(&repository, pinned, upstream_path)?,
+                self.tree_at(&pinned_repository, pinned, upstream_path)?,
             ) {
                 (None, _) => CachedChange::Missing,
+                // Object identifiers name contents, so trees compare across
+                // repositories.
                 (Some(new), Some(old)) if new == old => CachedChange::Unchanged,
                 (Some(_), _) => CachedChange::Changed,
-            }
-        } else {
-            CachedChange::PinnedNotCached
+            },
+            None => CachedChange::PinnedNotCached,
         };
         Ok(CachedState::Fetched { candidate, change })
+    }
+
+    /// The cached repository holding the commit `pinned`: `repository`, or
+    /// the cache of `pinned_url`; `None` when neither does.
+    fn pinned_repository(
+        &self,
+        repository: &Path,
+        name: &Name,
+        pinned: &Revision,
+        pinned_url: &str,
+    ) -> Result<Option<PathBuf>, SourceError> {
+        let commit = format!("{pinned}^{{commit}}");
+        if self.git.verify(repository, &commit)?.is_some() {
+            return Ok(Some(repository.to_path_buf()));
+        }
+        let moved_from = self.repository(name, pinned_url);
+        if moved_from == repository || !moved_from.is_dir() {
+            return Ok(None);
+        }
+        Ok(self.git.verify(&moved_from, &commit)?.map(|_| moved_from))
     }
 
     /// The candidate Revision recorded by the last [`SourceCache::fetch`],
     /// if any.
     fn cached_candidate(&self, repository: &Path) -> Result<Option<Revision>, SourceError> {
-        let output = match self.git.run(
-            Some(repository),
-            &[
-                OsStr::new("rev-parse"),
-                OsStr::new("--verify"),
-                OsStr::new("--quiet"),
-                OsStr::new("--end-of-options"),
-                OsStr::new(&format!("{CANDIDATE_REF}^{{commit}}")),
-            ],
-        ) {
-            Ok(output) => output,
-            Err(SourceError::Git { .. }) => return Ok(None),
-            Err(err) => return Err(err),
+        let Some(text) = self
+            .git
+            .verify(repository, &format!("{CANDIDATE_REF}^{{commit}}"))?
+        else {
+            return Ok(None);
         };
-        let text = String::from_utf8_lossy(&output);
-        Revision::new(text.trim())
+        Revision::new(&text)
             .map(Some)
             .map_err(|err| SourceError::UnexpectedOutput {
                 command: "git rev-parse".to_owned(),
@@ -516,21 +534,9 @@ impl SourceCache {
         } else {
             format!("{revision}:{path}")
         };
-        let output = match self.git.run(
-            Some(repository),
-            &[
-                OsStr::new("rev-parse"),
-                OsStr::new("--verify"),
-                OsStr::new("--quiet"),
-                OsStr::new("--end-of-options"),
-                OsStr::new(&object),
-            ],
-        ) {
-            Ok(output) => output,
-            Err(SourceError::Git { .. }) => return Ok(None),
-            Err(err) => return Err(err),
+        let Some(oid) = self.git.verify(repository, &object)? else {
+            return Ok(None);
         };
-        let oid = String::from_utf8_lossy(&output).trim().to_owned();
         let kind = self.git.run(
             Some(repository),
             &[OsStr::new("cat-file"), OsStr::new("-t"), OsStr::new(&oid)],
