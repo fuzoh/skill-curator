@@ -177,25 +177,24 @@ fn run_materialize(cli: &Cli, args: &MaterializeArgs) -> Result<(), Error> {
 fn run_install(cli: &Cli, args: InstallArgs) -> Result<(), Error> {
     let root = collection_root(cli)?;
     let home = home_dir("locates the Destinations")?;
+    let home_os = Some(home.as_path().as_os_str());
     let machine_config = match &cli.machine_config {
         Some(path) => path.clone(),
-        None => default_machine_config_path(
-            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-            Some(home.as_path().as_os_str()),
-        )
-        .ok_or_else(|| Error::Environment {
-            message: "cannot locate machine.toml; pass `--machine-config`".to_owned(),
-        })?,
+        None => {
+            default_machine_config_path(std::env::var_os("XDG_CONFIG_HOME").as_deref(), home_os)
+                .ok_or_else(|| Error::Environment {
+                    message: "cannot locate machine.toml; pass `--machine-config`".to_owned(),
+                })?
+        }
     };
-    let state = default_state_path(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        Some(home.as_path().as_os_str()),
-    )
-    .ok_or_else(|| Error::Environment {
+    let state = default_state_path(std::env::var_os("XDG_STATE_HOME").as_deref(), home_os)
+        .ok_or_else(|| {
+            Error::Environment {
         message:
             "cannot locate the install state; set `XDG_STATE_HOME` or `HOME` to an absolute path"
                 .to_owned(),
-    })?;
+    }
+        })?;
     let collection = Collection::load(&root)?;
     let destinations = collection.destinations(&machine_config, &home)?;
     let options = install::Options {

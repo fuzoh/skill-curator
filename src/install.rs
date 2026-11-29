@@ -508,10 +508,6 @@ pub fn install(
     if changed && !options.dry_run {
         state.save(state_path)?;
     }
-    let mut report = Report {
-        dry_run: options.dry_run,
-        ..Report::default()
-    };
     let (steps, warnings) = Planner {
         collection,
         layout: &layout,
@@ -521,20 +517,24 @@ pub fn install(
         warnings: Vec::new(),
     }
     .plan(&enabled);
-    report.warnings = warnings;
+    let mut items = Vec::with_capacity(steps.len());
     for step in steps {
         let outcome = if options.dry_run {
             step.kind.planned()
         } else {
             apply(&step, &mut state, state_path)?
         };
-        report.items.push(Item {
+        items.push(Item {
             destination: step.destination,
             location: step.location,
             outcome,
         });
     }
-    Ok(report)
+    Ok(Report {
+        dry_run: options.dry_run,
+        items,
+        warnings,
+    })
 }
 
 /// [`Written::what`] of a Skills directory.
@@ -1104,9 +1104,7 @@ impl Planner<'_> {
             );
         }
     }
-}
 
-impl Planner<'_> {
     /// What to do with the recorded Skills directory `dir`, which no enabled
     /// Destination writes any more, when its Skills cannot be pruned one by
     /// one: it cannot be read, is now a symbolic link (never followed) or
@@ -1335,22 +1333,11 @@ mod tests {
         Payload::File(Vec::new())
     }
 
-    fn outcome(kind: StepKind) -> Outcome {
-        kind.planned()
-    }
-
     #[test]
     fn writes_are_planned_from_the_recorded_and_current_hashes() {
         let (old, new, edited) = (digest("old"), digest("new"), digest("edited"));
         let plan = |managed: Option<&Digest>, found, force| {
-            outcome(plan_write(
-                managed,
-                found,
-                payload(),
-                new.clone(),
-                force,
-                "files",
-            ))
+            plan_write(managed, found, payload(), new.clone(), force, "files").planned()
         };
         assert_eq!(plan(None, Found::Missing, false), Outcome::Added);
         assert_eq!(plan(Some(&old), Found::Missing, false), Outcome::Added);
@@ -1409,7 +1396,7 @@ mod tests {
     #[test]
     fn removals_delete_only_unedited_copies_unless_forced() {
         let recorded = digest("installed");
-        let plan = |found, force| outcome(plan_removal(&recorded, found, force, "contents"));
+        let plan = |found, force| plan_removal(&recorded, found, force, "contents").planned();
         assert_eq!(plan(Found::Missing, false), Outcome::Forgotten);
         assert_eq!(
             plan(Found::Present(recorded.clone()), false),

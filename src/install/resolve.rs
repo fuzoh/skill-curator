@@ -39,9 +39,8 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     };
     for ancestor in parent.ancestors() {
         match fs::canonicalize(ancestor) {
-            Ok(resolved) => {
+            Ok(mut resolved) => {
                 let rest = parent.strip_prefix(ancestor).map_err(io::Error::other)?;
-                let mut resolved = resolved;
                 if !rest.as_os_str().is_empty() {
                     resolved.push(rest);
                 }
