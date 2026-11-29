@@ -896,28 +896,54 @@ fn an_unreachable_pinned_revision_degrades_to_a_two_way_comparison() -> TestResu
     assert_ne!(old, [("-".to_owned(), head.clone())]);
 
     let collection = fixture.load()?;
-    let plan = update::check(&collection, &fixture.cache()?, &skills(&["voiced"])?)?;
-    let voiced = planned(&plan, "voiced")?;
-    assert_eq!(voiced.status(), Status::NeedsAgent);
+    let plan = update::check(
+        &collection,
+        &fixture.cache()?,
+        &skills(&["paired", "voiced"])?,
+    )?;
+    // Both the Adaptation and every Composition input degrade to two-way,
+    // and need an agent even for `beta`, whose content did not change.
+    for skill in ["paired", "voiced"] {
+        let planned = planned(&plan, skill)?;
+        assert_eq!(planned.status(), Status::NeedsAgent, "{skill}");
+        assert!(
+            planned
+                .notes()
+                .iter()
+                .any(|note| note.starts_with("warning: two-way comparison")),
+            "{skill}: {:?}",
+            planned.notes()
+        );
+    }
+    let detail = planned(&plan, "paired")?.detail();
     assert!(
-        voiced
-            .notes()
-            .iter()
-            .any(|note| note.starts_with("warning: two-way comparison")),
-        "{:?}",
-        voiced.notes()
+        detail.contains("`alpha`") && detail.contains("`beta`"),
+        "{detail}"
     );
     let (report, printed) =
-        fixture.apply(&collection, plan, "a\n", &mut fixture.mock_agent(), None)?;
+        fixture.apply(&collection, plan, "a\na\n", &mut fixture.mock_agent(), None)?;
     assert!(printed.contains("warning: two-way comparison"), "{printed}");
-    assert_eq!(outcomes(&report), [("voiced", "Accepted")]);
+    assert_eq!(
+        outcomes(&report),
+        [("paired", "Accepted"), ("voiced", "Accepted")]
+    );
+    // Without the pinned Revisions there is no upstream diff to show.
+    assert_eq!(fixture.recorded(&format!("diffs-{}", runs + 1))?, "");
     assert!(
         fixture
-            .recorded(&format!("brief-{}", runs + 1))?
+            .recorded(&format!("brief-{}", runs + 2))?
             .contains("two-way comparison")
     );
     assert!(fixture.read_skill("voiced")?.contains("two questions"));
-    assert_eq!(fixture.pinned("voiced")?, [("-".to_owned(), head)]);
+    assert!(fixture.read_skill("paired")?.contains("two questions"));
+    assert_eq!(fixture.pinned("voiced")?, [("-".to_owned(), head.clone())]);
+    assert_eq!(
+        fixture.pinned("paired")?,
+        [
+            ("alpha".to_owned(), head.clone()),
+            ("beta".to_owned(), head)
+        ]
+    );
     Ok(())
 }
 
@@ -1358,5 +1384,210 @@ fn ctrl_c_during_a_review_ends_update_without_changing_the_skill() -> TestResult
     let status = child.wait()?;
     assert_eq!(status.code(), Some(update::INTERRUPTED));
     assert_eq!(fixture.snapshot()?, before);
+    Ok(())
+}
+
+#[test]
+fn an_unrecorded_skill_directory_blocks_the_update_and_is_never_overwritten() -> TestResult {
+    let fixture = Fixture::unaccepted()?;
+    // The user wrote `skills/alpha/` before declaring `alpha` upstream.
+    let mine = "---\nname: alpha\ndescription: Mine.\n---\nMine.\n";
+    fs::create_dir_all(fixture.skill("alpha"))?;
+    fs::write(fixture.skill("alpha").join("SKILL.md"), mine)?;
+    let before = fixture.snapshot()?;
+    let collection = fixture.load()?;
+    let plan = update::check(&collection, &fixture.cache()?, &skills(&["alpha"])?)?;
+    let alpha = planned(&plan, "alpha")?;
+    assert_eq!(alpha.status(), Status::Blocked);
+    assert_eq!(alpha.detail(), "skills/alpha/ exists but is not recorded");
+    assert!(
+        alpha
+            .notes()
+            .iter()
+            .any(|note| note.contains("lock.toml records no accepted state for it")),
+        "{:?}",
+        alpha.notes()
+    );
+    assert_eq!(plan.pending(), 1);
+    fixture
+        .command()
+        .args(["check", "--skill", "alpha"])
+        .assert()
+        .code(FAILURE)
+        .stdout(predicate::str::contains("blocked"));
+    let (report, _) = fixture.apply(&collection, plan, "y\n", &mut NoAgent, None)?;
+    assert!(report.skills.is_empty());
+    assert_eq!(report.unresolved(), 1);
+    assert_eq!(fixture.snapshot()?, before);
+
+    // Written after `check` planned the first acceptance: the directory wins.
+    let plan = update::check(&collection, &fixture.cache()?, &skills(&["trimmed"])?)?;
+    assert_eq!(statuses(&plan), [("trimmed", Status::DeterministicOnly)]);
+    fs::create_dir_all(fixture.skill("trimmed"))?;
+    fs::write(fixture.skill("trimmed").join("SKILL.md"), mine)?;
+    let before = fixture.snapshot()?;
+    let (report, _) = fixture.apply(&collection, plan, "y\n", &mut NoAgent, None)?;
+    assert!(
+        matches!(
+            report.skills.as_slice(),
+            [(_, Outcome::Failed(UpdateError::Changed { .. }))]
+        ),
+        "{:?}",
+        report.skills
+    );
+    assert_eq!(fixture.snapshot()?, before);
+    fixture.assert_no_leftovers()?;
+    Ok(())
+}
+
+#[test]
+fn an_upstream_change_the_frontmatter_rules_remove_is_a_no_op() -> TestResult {
+    let fixture = Fixture::new()?;
+    // `trimmed` and `voiced` remove `icon` (D1); nothing else changes.
+    fixture.write_upstream(
+        "skills/alpha/SKILL.md",
+        &ALPHA_SKILL_MD.replace("icon: flame", "icon: fire"),
+    )?;
+    let head = fixture.commit("change icon")?;
+    let before = fixture.snapshot()?;
+    let collection = fixture.load()?;
+    let plan = update::check(&collection, &fixture.cache()?, &Selection::default())?;
+    assert_eq!(
+        statuses(&plan),
+        [
+            ("alpha", Status::DeterministicOnly),
+            ("paired", Status::NeedsAgent),
+            ("trimmed", Status::NoOp),
+            ("voiced", Status::NoOp),
+        ]
+    );
+    let plan = update::check(
+        &collection,
+        &fixture.cache()?,
+        &skills(&["trimmed", "voiced"])?,
+    )?;
+    let (report, _) = fixture.apply(&collection, plan, "y\n", &mut NoAgent, None)?;
+    assert_eq!(
+        outcomes(&report),
+        [("trimmed", "Bumped"), ("voiced", "Bumped")]
+    );
+    let after = fixture.snapshot()?;
+    for (path, contents) in &before {
+        if path.starts_with("skills") {
+            assert_eq!(after.get(path), Some(contents), "{}", path.display());
+        }
+    }
+    for skill in ["trimmed", "voiced"] {
+        assert_eq!(fixture.pinned(skill)?, [("-".to_owned(), head.clone())]);
+    }
+    Ok(())
+}
+
+#[test]
+fn accepted_manual_edits_of_a_deterministic_skill_are_carried_over_by_an_agent() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.skill("trimmed").join("README.md"), "Mine.\n")?;
+    let report = materialize::materialize(
+        &fixture.load()?,
+        &fixture.cache()?,
+        &materialize::Options {
+            accept: vec![name("trimmed")?],
+            reset: Vec::new(),
+        },
+    )?;
+    assert_eq!(report.pending(), 0);
+    let head = fixture.change_alpha()?;
+    let plan = fixture.check(&skills(&["trimmed"])?)?;
+    let trimmed = planned(&plan, "trimmed")?;
+    assert_eq!(trimmed.status(), Status::NeedsAgent);
+    assert!(
+        trimmed
+            .detail()
+            .ends_with("; accepted manual edits must be carried over"),
+        "{}",
+        trimmed.detail()
+    );
+    let (report, printed) = fixture.update(skills(&["trimmed"])?, "a\n")?;
+    assert_eq!(outcomes(&report), [("trimmed", "Accepted")], "{printed}");
+    assert_eq!(
+        fs::read_to_string(fixture.skill("trimmed").join("README.md"))?,
+        "Mine.\n"
+    );
+    assert!(fixture.read_skill("trimmed")?.contains("two questions"));
+    assert_eq!(fixture.pinned("trimmed")?, [("-".to_owned(), head)]);
+    Ok(())
+}
+
+#[test]
+fn a_source_that_cannot_be_fetched_fails_every_skill_of_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    let manifest = fixture.collection().join("manifest.toml");
+    let url = format!("file://{}", fixture.upstream().display());
+    let missing = format!("file://{}", fixture.dir.path().join("missing").display());
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)?.replace(&url, &missing),
+    )?;
+    let before = fixture.snapshot()?;
+    let collection = fixture.load()?;
+    let plan = update::check(&collection, &fixture.cache()?, &Selection::default())?;
+    assert!(
+        statuses(&plan)
+            .iter()
+            .all(|(_, status)| *status == Status::Failed),
+        "{:?}",
+        statuses(&plan)
+    );
+    assert!(
+        planned(&plan, "alpha")?
+            .notes()
+            .iter()
+            .any(|note| note.starts_with("cannot fetch Source `upstream`")),
+        "{:?}",
+        planned(&plan, "alpha")?.notes()
+    );
+    assert_eq!(plan.pending(), 4);
+    fixture
+        .command()
+        .arg("check")
+        .assert()
+        .code(FAILURE)
+        .stdout(predicate::str::contains("failed"));
+    let (report, _) = fixture.apply(&collection, plan, "", &mut NoAgent, None)?;
+    assert!(report.skills.is_empty());
+    assert_eq!(report.unresolved(), 4);
+    assert_eq!(fixture.snapshot()?, before);
+    Ok(())
+}
+
+#[test]
+fn an_invalid_edit_keeps_the_previous_proposal() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.change_alpha()?;
+    let collection = fixture.load()?;
+    let plan = update::check(&collection, &fixture.cache()?, &skills(&["voiced"])?)?;
+    let mut agent = fixture.mock_agent();
+    // The editor replaces `SKILL.md` with one that has no frontmatter.
+    let editor = Editor::new(
+        "sh",
+        ["-c", "printf 'No frontmatter.\\n' > \"$1\"", "editor"],
+    );
+    let (report, printed) =
+        fixture.apply(&collection, plan, "e\nabort\na\n", &mut agent, Some(editor))?;
+    assert_eq!(outcomes(&report), [("voiced", "Accepted")], "{printed}");
+    assert!(
+        printed.contains("The proposed Skill was rejected"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("the previous proposal is kept"),
+        "{printed}"
+    );
+    let voiced = fixture.read_skill("voiced")?;
+    assert!(
+        voiced.starts_with("---\nname: alpha\n") && voiced.ends_with("Agent line.\n"),
+        "{voiced}"
+    );
+    fixture.assert_no_leftovers()?;
     Ok(())
 }
