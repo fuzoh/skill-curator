@@ -9,8 +9,13 @@
 //! (`~/.local/state/skill-curator/` by default), never inside a Destination,
 //! where harnesses would scan it.
 //!
+//! The state also records the canonical root of the Collection it was
+//! written from, so that installing from another Collection never prunes
+//! what the first one installed without the user's explicit decision.
+//!
 //! ```toml
 //! format = 1
+//! collection = "/home/user/dotfiles/collection"
 //!
 //! [skills_dirs."/home/user/.claude/skills"]
 //! destination = "claude"
@@ -45,6 +50,10 @@ pub const STATE_FILE: &str = "install.toml";
 pub struct InstallState {
     /// State format; only [`STATE_FORMAT`] is understood.
     pub format: u32,
+    /// Canonical root of the Collection whose Skills and instruction files
+    /// the state records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<PathBuf>,
     /// Managed Skills, by absolute Skills directory of a Destination.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub skills_dirs: BTreeMap<PathBuf, ManagedSkills>,
@@ -57,6 +66,7 @@ impl Default for InstallState {
     fn default() -> Self {
         Self {
             format: STATE_FORMAT,
+            collection: None,
             skills_dirs: BTreeMap::new(),
             instruction_files: BTreeMap::new(),
         }
@@ -204,9 +214,10 @@ impl InstallState {
             ));
         }
         let paths = self
-            .skills_dirs
-            .keys()
-            .map(|path| ("skills_dirs", path))
+            .collection
+            .iter()
+            .map(|path| ("collection", path))
+            .chain(self.skills_dirs.keys().map(|path| ("skills_dirs", path)))
             .chain(
                 self.instruction_files
                     .keys()
@@ -239,6 +250,12 @@ impl InstallState {
             fs::create_dir_all(parent).map_err(write_error)?;
         }
         write_file(path, text.as_bytes(), true).map_err(write_error)
+    }
+
+    /// Whether the state records any Skill or instruction file.
+    #[must_use]
+    pub fn has_records(&self) -> bool {
+        !self.skills_dirs.is_empty() || !self.instruction_files.is_empty()
     }
 
     /// Hash recorded for Skill `name` in `skills_dir`.
@@ -378,6 +395,9 @@ mod tests {
         assert_eq!(InstallState::load(&path).unwrap(), InstallState::default());
 
         let mut state = InstallState::default();
+        assert!(!state.has_records());
+        state.collection = Some(PathBuf::from("/home/user/dotfiles/collection"));
+        assert!(!state.has_records());
         let skills = Path::new("/home/user/.claude/skills");
         state.record_skill(
             &name("claude"),
@@ -392,7 +412,11 @@ mod tests {
         );
         state.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("format = 1\n"), "{text}");
+        assert!(
+            text.starts_with("format = 1\ncollection = \"/home/user/dotfiles/collection\"\n"),
+            "{text}"
+        );
+        assert!(state.has_records());
         assert!(
             text.contains("[skills_dirs.\"/home/user/.claude/skills\"]"),
             "{text}"
@@ -485,6 +509,10 @@ mod tests {
                     "format = 1\n[skills_dirs.\"/\"]\ndestination = \"d\"\nskills = {{ etc = \"{digest}\" }}\n"
                 ),
                 "`/` must be an absolute path below the filesystem root",
+            ),
+            (
+                "format = 1\ncollection = \"collection\"\n",
+                "collection: `collection` must be an absolute path",
             ),
         ] {
             fs::write(&path, text).unwrap();

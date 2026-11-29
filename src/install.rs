@@ -33,6 +33,12 @@
 //! that was itself replaced by a symbolic link to it) is taken over under the
 //! new spelling instead of being pruned.
 //!
+//! The state belongs to one Collection, recorded by its canonical root.
+//! Installing from another Collection is refused unless
+//! [`Options::switch_collection`] is set: otherwise every Skill and
+//! instruction file the first Collection installed and the second does not
+//! would be pruned.
+//!
 //! All writes go through a staging entry next to the location and a rename, so
 //! a failure never leaves a half-written Skill or file. Nothing is written in
 //! a dry run ([`Options::dry_run`]), not even the state.
@@ -69,6 +75,10 @@ pub struct Options {
     /// forget unreachable ones. Unmanaged locations are never touched, even
     /// with `force`.
     pub force: bool,
+    /// Install from this Collection even though the state records what
+    /// another Collection installed, which becomes this Collection's to
+    /// update and prune.
+    pub switch_collection: bool,
 }
 
 /// Failure of `install` as a whole.
@@ -90,6 +100,15 @@ pub enum InstallError {
         state: PathBuf,
         /// Why.
         reason: String,
+    },
+    /// The state records what another Collection installed.
+    OtherCollection {
+        /// State file.
+        state: PathBuf,
+        /// Canonical root of the Collection the state records, if any.
+        recorded: Option<PathBuf>,
+        /// Canonical root of the Collection of this run.
+        current: PathBuf,
     },
     /// The Collection root cannot be resolved.
     CollectionRoot {
@@ -114,6 +133,28 @@ impl fmt::Display for InstallError {
                 "cannot use {} for the install state: {reason}; point `XDG_STATE_HOME` elsewhere",
                 state.display()
             ),
+            Self::OtherCollection {
+                state,
+                recorded,
+                current,
+            } => {
+                let (owner, fix) = match recorded {
+                    Some(recorded) => (
+                        format!("the Collection {}", recorded.display()),
+                        format!(
+                            "run `skill-curator --collection {} install` instead, or ",
+                            recorded.display()
+                        ),
+                    ),
+                    None => ("another Collection".to_owned(), String::new()),
+                };
+                write!(
+                    f,
+                    "the install state {} records the Skills and instruction files installed on this machine from {owner}, not from {}; {fix}pass `--switch-collection` to install from this Collection and prune what only the other one installed (preview it with `--dry-run --switch-collection`)",
+                    state.display(),
+                    current.display()
+                )
+            }
             Self::CollectionRoot { root, source } => write!(
                 f,
                 "cannot resolve the Collection root {}: {source}",
@@ -128,7 +169,9 @@ impl std::error::Error for InstallError {
         match self {
             Self::State(err) => Some(err),
             Self::CollectionRoot { source, .. } => Some(source),
-            Self::StateInDestination { .. } | Self::StatePath { .. } => None,
+            Self::StateInDestination { .. }
+            | Self::StatePath { .. }
+            | Self::OtherCollection { .. } => None,
         }
     }
 }
@@ -429,9 +472,10 @@ impl Report {
 /// # Errors
 ///
 /// Returns an [`InstallError`] when the Collection root cannot be resolved,
-/// or when the state file path has a `..` component, lies inside an enabled
+/// when the state file path has a `..` component, lies inside an enabled
 /// Destination (as written or once symbolic links are resolved), or cannot
-/// be read or written. Problems with single locations are reported as
+/// be read or written, or when the state records what another Collection
+/// installed and [`Options::switch_collection`] is not set. Problems with single locations are reported as
 /// pending [`Outcome`]s instead, after every other location is processed.
 pub fn install(
     collection: &Collection,
@@ -446,7 +490,22 @@ pub fn install(
     let layout = Layout::new(collection.root(), &enabled)?;
     layout.check_state_path(state_path)?;
     let mut state = InstallState::load(state_path)?;
-    if layout.adopt(&mut state) && !options.dry_run {
+    let mut changed = false;
+    if state.collection.as_ref() != Some(&layout.collection) {
+        if state.has_records() {
+            if !options.switch_collection {
+                return Err(InstallError::OtherCollection {
+                    state: state_path.to_path_buf(),
+                    recorded: state.collection.clone(),
+                    current: layout.collection.clone(),
+                });
+            }
+            changed = true;
+        }
+        state.collection = Some(layout.collection.clone());
+    }
+    changed |= layout.adopt(&mut state);
+    if changed && !options.dry_run {
         state.save(state_path)?;
     }
     let mut report = Report {

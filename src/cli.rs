@@ -67,6 +67,11 @@ pub struct InstallArgs {
     /// skill-curator did not install are never touched.
     #[arg(long)]
     pub force: bool,
+    /// Install from this Collection although skill-curator last installed
+    /// from another one on this machine. What only the other Collection
+    /// installed is then pruned.
+    #[arg(long)]
+    pub switch_collection: bool,
 }
 
 /// Choices for Skills whose files in `skills/<name>/` were edited by hand.
@@ -196,6 +201,7 @@ fn run_install(cli: &Cli, args: InstallArgs) -> Result<(), Error> {
     let options = install::Options {
         dry_run: args.dry_run,
         force: args.force,
+        switch_collection: args.switch_collection,
     };
     let report = install::install(&collection, &destinations, &state, options)?;
     for warning in &report.warnings {
@@ -351,6 +357,15 @@ mod tests {
             Command::Install(InstallArgs {
                 dry_run: true,
                 force: true,
+                switch_collection: false,
+            })
+        );
+        let cli = Cli::try_parse_from(["skill-curator", "install", "--switch-collection"]).unwrap();
+        assert_eq!(
+            cli.command,
+            Command::Install(InstallArgs {
+                switch_collection: true,
+                ..InstallArgs::default()
             })
         );
     }

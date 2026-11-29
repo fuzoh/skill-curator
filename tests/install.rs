@@ -763,6 +763,13 @@ fn ownership_state_lives_in_the_state_directory_only() -> TestResult {
     let state = fs::read_to_string(fixture.state_file())?;
     assert!(
         state.contains(&format!(
+            "collection = \"{}\"",
+            fs::canonicalize(fixture.collection())?.display()
+        )),
+        "{state}"
+    );
+    assert!(
+        state.contains(&format!(
             "[skills_dirs.\"{}\"]",
             fixture.claude_skills().display()
         )),
@@ -1286,5 +1293,112 @@ fn copies_behind_a_dangling_link_are_forgotten() -> TestResult {
     );
     let state = fs::read_to_string(fixture.state_file())?;
     assert!(!state.contains(".pi"), "{state}");
+    Ok(())
+}
+
+#[test]
+fn another_collection_never_prunes_what_the_first_installed_unless_switched() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.install(&[]).success();
+    let before = entries(&fixture.home())?;
+    let first = fs::canonicalize(fixture.collection())?;
+
+    // A scratch Collection installing one Skill to its own Destination.
+    let other = fixture.dir.path().join("other");
+    fs::create_dir_all(other.join("skills/scratch"))?;
+    fs::write(
+        other.join("manifest.toml"),
+        "[skills.scratch]\nmode = \"local\"\n\n[destinations.scratch]\nharness = \"generic\"\nskills_dir = \"~/scratch\"\n",
+    )?;
+    fs::write(
+        other.join("skills/scratch/SKILL.md"),
+        "---\nname: scratch\ndescription: Scratch.\n---\n",
+    )?;
+    let other_arg = other.to_str().ok_or("non-UTF-8 path")?;
+    fixture
+        .command(&["--collection", other_arg, "materialize"])
+        .assert()
+        .success();
+    let second = fs::canonicalize(&other)?;
+    let state = fs::read_to_string(fixture.state_file())?;
+
+    for args in [&[][..], &["--dry-run"][..], &["--force"][..]] {
+        let mut all = vec!["--collection", other_arg, "install"];
+        all.extend_from_slice(args);
+        let assert = fixture.command(&all).assert().code(FAILURE);
+        let err = stderr(&assert);
+        assert!(
+            err.contains(&format!(
+                "records the Skills and instruction files installed on this machine from the Collection {}, not from {}; run `skill-curator --collection {} install` instead, or pass `--switch-collection`",
+                first.display(),
+                second.display(),
+                first.display()
+            )),
+            "{err}"
+        );
+        assert_eq!(stdout(&assert), "");
+        assert_eq!(entries(&fixture.home())?, before);
+        assert_eq!(fs::read_to_string(fixture.state_file())?, state);
+    }
+
+    // A dry run previews the switch.
+    let assert = fixture
+        .command(&[
+            "--collection",
+            other_arg,
+            "install",
+            "--dry-run",
+            "--switch-collection",
+        ])
+        .assert()
+        .success();
+    let out = stdout(&assert);
+    assert!(
+        out.contains("claude: would remove Skill `grill-me`"),
+        "{out}"
+    );
+    assert!(out.contains("scratch: would add Skill `scratch`"), "{out}");
+    assert_eq!(entries(&fixture.home())?, before);
+    assert_eq!(fs::read_to_string(fixture.state_file())?, state);
+
+    // The first Collection still installs as before.
+    let assert = fixture.install(&[]).success();
+    assert!(
+        stdout(&assert).starts_with("0 added, 0 updated, 0 removed, 6 unchanged"),
+        "{}",
+        stdout(&assert)
+    );
+
+    // Switching prunes what only the first Collection installed.
+    let assert = fixture
+        .command(&["--collection", other_arg, "install", "--switch-collection"])
+        .assert()
+        .success();
+    let out = stdout(&assert);
+    assert!(out.contains("claude: removed Skill `grill-me`"), "{out}");
+    assert!(
+        out.contains("claude: removed the instruction file"),
+        "{out}"
+    );
+    assert!(fixture.home().join("scratch/scratch/SKILL.md").is_file());
+    assert!(!fixture.claude_md().exists());
+    let state = fs::read_to_string(fixture.state_file())?;
+    assert!(
+        state.contains(&format!("collection = \"{}\"", second.display())),
+        "{state}"
+    );
+
+    // Now the first Collection is the other one.
+    let assert = fixture.install(&[]).code(FAILURE);
+    assert!(
+        stderr(&assert).contains(&format!(
+            "from the Collection {}, not from {}",
+            second.display(),
+            first.display()
+        )),
+        "{}",
+        stderr(&assert)
+    );
+    assert!(!fixture.claude_md().exists());
     Ok(())
 }
