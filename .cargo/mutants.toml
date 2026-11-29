@@ -40,6 +40,15 @@ examine_globs = [
     # the private staging root outside the shared temporary directory.
     "src/rewrite/output.rs",
     "src/rewrite/staging.rs",
+    # Install: ownership of paths in Destinations (unmanaged files are never
+    # touched, manual edits block overwrite and deletion unless forced),
+    # confinement of writes and removals inside Destination roots without
+    # following symbolic links, resolution of symbolic links among their
+    # ancestors (never into the Collection or another Destination), and
+    # validation of the ownership state.
+    "src/install.rs",
+    "src/install/resolve.rs",
+    "src/install/state.rs",
     # Update conflict handling.
     "src/conflict.rs",
     "src/conflict/**/*.rs",
