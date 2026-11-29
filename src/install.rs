@@ -1323,7 +1323,7 @@ mod tests {
     }
 
     #[test]
-    fn descriptions_name_the_destination_target_and_next_step() {
+    fn descriptions_name_the_destination_location_and_next_step() {
         let name = Name::new("grill-me").unwrap();
         let skill = Location::Skill {
             name: name.clone(),

@@ -136,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn install_unresolved_counts_the_targets_and_fails() {
+    fn install_unresolved_counts_the_locations_and_fails() {
         assert_eq!(
             Error::InstallUnresolved { count: 1 }.to_string(),
             "1 path in a Destination needs attention; it was left untouched"
