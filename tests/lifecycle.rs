@@ -1013,7 +1013,14 @@ fn status_details_input_drift_and_upstream_skills_missing_from_a_fetched_revisio
         "examples/starter-source/skills/commit-message",
     ])?;
     let removed = fixture.commit("remove commit-message")?;
-    fixture.run(&["check"]);
+    // A Composition input missing upstream needs attention.
+    let checked = fixture.run(&["check"]).code(FAILURE);
+    let table = stdout(&checked);
+    assert_eq!(
+        check_row(&table, "review-and-commit"),
+        ["review-and-commit", "composition", "missing/moved"],
+        "{table}"
+    );
     let (code, out) = fixture.status()?;
     assert_eq!(code, Some(FAILURE), "{out}");
     for skill in ["commit-message", "review-and-commit, input `commit`"] {
@@ -1037,6 +1044,107 @@ fn status_details_input_drift_and_upstream_skills_missing_from_a_fetched_revisio
         out.ends_with("3 changes to apply, 2 items needing attention\n"),
         "{out}"
     );
+    Ok(())
+}
+
+#[test]
+fn status_names_commands_that_work_for_unusable_skills_and_follows_a_moved_source() -> TestResult {
+    let fixture = Fixture::installed()?;
+    let initial = fixture.git(&["rev-parse", "HEAD"])?;
+
+    // A symbolic link in an accepted Copy Skill: `--accept` would refuse
+    // it, so status names `--reset` only, and that works.
+    let link = fixture.collection().join("skills/commit-message/link.md");
+    std::os::unix::fs::symlink("/etc/passwd", &link)?;
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(FAILURE), "{out}");
+    assert_line_with(
+        &out,
+        "  commit-message: skills/commit-message/ cannot be used as it is (",
+        &[
+            "link.md is a symbolic link",
+            "run `skill-curator materialize --reset commit-message`",
+        ],
+    );
+    assert!(!out.contains("--accept"), "{out}");
+    fixture
+        .run(&["materialize", "--reset", "commit-message"])
+        .success();
+    assert!(fs::symlink_metadata(&link).is_err(), "the link is gone");
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert_line(&out, "  commit-message: clean");
+
+    // The Source moves to another repository, which has one more commit.
+    let moved = fixture.dir.path().join("moved.git");
+    let output = Command::new("git")
+        .env_clear()
+        .envs(fixture.env())
+        .arg("clone")
+        .arg("--quiet")
+        .arg("--bare")
+        .arg(fixture.upstream())
+        .arg(&moved)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    fixture.append_upstream("skills/commit-message/SKILL.md", "\nMention the issue.\n")?;
+    let changed = fixture.commit("change commit-message")?;
+    fixture.git(&["push", "--quiet", &moved.display().to_string(), "main"])?;
+    let manifest = fixture.read_collection("manifest.toml")?;
+    let old_url = format!("file://{}", fixture.upstream().display());
+    let new_url = format!("file://{}", moved.display());
+    assert!(manifest.contains(&old_url), "{manifest}");
+    fs::write(
+        fixture.collection().join("manifest.toml"),
+        manifest.replace(&old_url, &new_url),
+    )?;
+
+    // `update` records the new URL, which `inputs_hash` leaves out.
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    for skill in ["code-review", "commit-message", "review-and-commit"] {
+        assert_line(
+            &out,
+            &format!(
+                "  {skill}: inputs changed since it was accepted: the URL of its Source; run `skill-curator update` to apply them"
+            ),
+        );
+    }
+    // Nothing fetched from the new URL yet.
+    assert_line_with(
+        &out,
+        "  commit-message: `examples/starter-source/skills/commit-message` from Source `starter` at Revision ",
+        &[&initial[..12], "not fetched on this machine yet"],
+    );
+
+    // `check` fetches the new URL; status reads the same cache, and
+    // compares with the pinned Revision fetched from the old one.
+    let checked = fixture.run(&["check"]).success();
+    let table = stdout(&checked);
+    assert_eq!(
+        check_row(&table, "commit-message"),
+        ["commit-message", "copy", "deterministic-only"],
+        "{table}"
+    );
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert_line_with(
+        &out,
+        "  commit-message: `examples/starter-source/skills/commit-message` from Source `starter` at Revision ",
+        &[
+            &initial[..12],
+            &format!("update fetched: Revision {} changes it", &changed[..12]),
+        ],
+    );
+    assert_line_with(
+        &out,
+        "  code-review: `examples/starter-source/skills/code-review` from Source `starter` at Revision ",
+        &[&format!(
+            "fetched Revision {} leaves it unchanged",
+            &changed[..12]
+        )],
+    );
+    assert!(!out.starts_with("Clean"), "{out}");
     Ok(())
 }
 

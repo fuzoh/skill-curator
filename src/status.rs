@@ -25,7 +25,7 @@ use crate::collection::lock::{LockedSkill, Revision};
 use crate::collection::manifest::{Skill, Source};
 use crate::collection::{Collection, CollectionError, Entry, LOCK_FILE, SKILLS_DIR, inspect};
 use crate::diff::escape_controls;
-use crate::hash::HashError;
+use crate::hash::{Digest, HashError};
 use crate::install::{self, Item, Outcome};
 use crate::materialize::{identity_change, resettable};
 use crate::safety::{HomeDir, Name, RelativePath};
@@ -66,12 +66,19 @@ pub enum InputChange {
     /// The declared upstream Skill (Source or upstream path) differs from
     /// the pinned one.
     Upstream,
+    /// The URL of a pinned Source in `manifest.toml` differs from the one
+    /// its Revision was fetched from.
+    SourceUrl,
     /// The written intent changed.
     Intent,
     /// The frontmatter rules (D1) changed.
     Frontmatter,
     /// The file rules (D2) changed.
     Files,
+    /// The file rules (D2) of an agent-assisted Skill (an Adapt Skill with
+    /// written intent, or a Composition) changed: files they now keep need
+    /// an agent rewrite.
+    AgentFiles,
     /// The file rules (D2) of a Composition input changed.
     CompositionFiles,
     /// The declaration changed in a way `lock.toml` does not detail.
@@ -82,18 +89,27 @@ impl InputChange {
     fn describe(self) -> &'static str {
         match self {
             Self::Upstream => "the declared upstream Skill (Source or upstream path)",
+            Self::SourceUrl => "the URL of its Source",
             Self::Intent => "the written intent",
             Self::Frontmatter => "the frontmatter rules (D1)",
             Self::Files => "the file rules (D2)",
+            Self::AgentFiles => "the file rules (D2) of an agent-assisted Skill",
             Self::CompositionFiles => "the file rules (D2) of a Composition input",
             Self::Declaration => "the declaration",
         }
     }
 
     /// Whether applying the change needs `update` rather than `materialize`:
-    /// another upstream Skill, or an agent rewrite.
+    /// another upstream Skill or Source URL, or an agent rewrite.
     fn needs_update(self) -> bool {
-        matches!(self, Self::Upstream | Self::Intent | Self::CompositionFiles)
+        matches!(
+            self,
+            Self::Upstream
+                | Self::SourceUrl
+                | Self::Intent
+                | Self::AgentFiles
+                | Self::CompositionFiles
+        )
     }
 }
 
@@ -119,8 +135,25 @@ pub enum SkillDrift {
     },
     /// Output drift of a local Skill: edited since it was last recorded.
     LocalEdits,
+    /// `skills/<name>/` is missing, or holds a symbolic link, a special
+    /// file, or a name that is not UTF-8: no command records it as it is.
+    Unusable {
+        /// What is wrong.
+        reason: String,
+        /// Whether `materialize --reset` can rebuild it.
+        resettable: bool,
+    },
+    /// A Skill turned local while `lock.toml` still records the upstream
+    /// provenance or inputs of its accepted state.
+    TurnedLocal,
     /// Input drift: the inputs changed since the Skill was accepted.
     InputsChanged(Vec<InputChange>),
+    /// The inputs changed, but `lock.toml` does not record which rules
+    /// produced the accepted Skill, so the change cannot be replayed.
+    RulesNotRecorded {
+        /// Whether `materialize --reset` can rebuild it.
+        resettable: bool,
+    },
     /// The Skill could not be compared.
     Failed(String),
 }
@@ -130,10 +163,16 @@ impl SkillDrift {
     #[must_use]
     pub fn level(&self) -> Level {
         match self {
-            Self::NotAccepted | Self::NotRecorded | Self::LocalEdits | Self::InputsChanged(_) => {
-                Level::Change
-            }
-            Self::Unrecorded | Self::ManualEdits { .. } | Self::Failed(_) => Level::Attention,
+            Self::NotAccepted
+            | Self::NotRecorded
+            | Self::LocalEdits
+            | Self::TurnedLocal
+            | Self::InputsChanged(_) => Level::Change,
+            Self::Unrecorded
+            | Self::ManualEdits { .. }
+            | Self::Unusable { .. }
+            | Self::RulesNotRecorded { .. }
+            | Self::Failed(_) => Level::Attention,
         }
     }
 
@@ -164,6 +203,21 @@ impl SkillDrift {
             Self::LocalEdits => format!(
                 "edited since it was recorded in {LOCK_FILE}; run `skill-curator materialize` to record the edits"
             ),
+            Self::Unusable {
+                reason,
+                resettable: true,
+            } => format!(
+                "{dir} cannot be used as it is ({reason}); run `skill-curator materialize --reset {name}` to rebuild it, or repair it by hand"
+            ),
+            Self::Unusable {
+                reason,
+                resettable: false,
+            } => format!(
+                "{dir} cannot be used as it is ({reason}); repair it by hand, or restore it from the Collection's Git history"
+            ),
+            Self::TurnedLocal => format!(
+                "turned local, but {LOCK_FILE} still records its upstream provenance; run `skill-curator materialize` to record it as a local Skill"
+            ),
             Self::InputsChanged(changes) => {
                 let what = changes
                     .iter()
@@ -179,6 +233,12 @@ impl SkillDrift {
                     "inputs changed since it was accepted: {what}; run `{command}` to apply them"
                 )
             }
+            Self::RulesNotRecorded { resettable: true } => format!(
+                "inputs changed since it was accepted, but {LOCK_FILE} does not record which rules produced it; run `skill-curator materialize --reset {name}` to rebuild it"
+            ),
+            Self::RulesNotRecorded { resettable: false } => format!(
+                "inputs changed since it was accepted, but {LOCK_FILE} does not record which rules produced it; run `skill-curator update` to accept it again"
+            ),
             Self::Failed(reason) => format!("cannot compare it: {reason}"),
         }
     }
@@ -423,15 +483,22 @@ impl Report {
                 lines.push(finding(&drift.describe()));
             }
         }
-        if self.enabled_destinations == 0 {
-            lines.push("  no Destination is enabled on this machine".to_owned());
-        } else {
-            lines.push(format!(
-                "  {up_to_date} installed {} up to date in {} enabled {}",
-                plural(up_to_date, "location", "locations"),
-                self.enabled_destinations,
-                plural(self.enabled_destinations, "Destination", "Destinations")
-            ));
+        // Nothing is summed up about Destinations that could not be compared.
+        let compared = !self
+            .destinations
+            .iter()
+            .any(|drift| matches!(drift, DestinationDrift::Failed(_)));
+        if compared {
+            lines.push(if self.enabled_destinations == 0 {
+                "  no Destination is enabled on this machine".to_owned()
+            } else {
+                format!(
+                    "  {up_to_date} installed {} up to date in {} enabled {}",
+                    plural(up_to_date, "location", "locations"),
+                    self.enabled_destinations,
+                    plural(self.enabled_destinations, "Destination", "Destinations")
+                )
+            });
         }
 
         lines.push(if self.is_clean() {
@@ -489,24 +556,61 @@ pub fn status(collection: &Collection, context: &Context<'_>) -> Report {
 }
 
 fn skill_drift(collection: &Collection, name: &Name, skill: &Skill) -> Vec<SkillDrift> {
-    let local = matches!(skill, Skill::Local(_));
     let Some(locked) = collection.lock().skills.get(name) else {
-        return vec![if local {
-            SkillDrift::NotRecorded
-        } else {
-            match inspect(collection.root(), &[SKILLS_DIR, name.as_str()]) {
+        return vec![match skill {
+            // `materialize` records a local Skill only when it can hash it.
+            Skill::Local(_) => match output_digest(collection, name, skill) {
+                Ok(_) => SkillDrift::NotRecorded,
+                Err(drift) => drift,
+            },
+            _ => match inspect(collection.root(), &[SKILLS_DIR, name.as_str()]) {
                 Ok(Entry::Missing) => SkillDrift::NotAccepted,
                 Ok(_) => SkillDrift::Unrecorded,
                 Err(err) => SkillDrift::Failed(err.to_string()),
-            }
+            },
         }];
     };
     let mut drifts = Vec::new();
     drifts.extend(output_drift(collection, name, skill, locked));
-    if !local {
+    if matches!(skill, Skill::Local(_)) {
+        // The condition under which `materialize` rewrites the entry of a
+        // local Skill whose files are unchanged.
+        if locked.inputs_hash.is_some() || !locked.provenance.is_empty() {
+            drifts.push(SkillDrift::TurnedLocal);
+        }
+    } else {
         drifts.extend(input_drift(collection, name, skill, locked));
     }
     drifts
+}
+
+/// The digest of `skills/<name>/`, or the drift to report when it cannot
+/// be hashed. A missing directory, a symbolic link, a special file, or a
+/// name that is not UTF-8 make it unusable: no command records it as it is.
+fn output_digest(
+    collection: &Collection,
+    name: &Name,
+    skill: &Skill,
+) -> Result<Digest, SkillDrift> {
+    let unusable = |reason: String| SkillDrift::Unusable {
+        reason,
+        resettable: resettable(skill),
+    };
+    match collection.output_digest(name) {
+        Ok(digest) => Ok(digest),
+        Err(CollectionError::Hash(HashError::Io { source, .. }))
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Err(unusable("the directory is missing".to_owned()))
+        }
+        Err(CollectionError::Hash(
+            err @ (HashError::Symlink { .. }
+            | HashError::SpecialFile { .. }
+            | HashError::NotADirectory { .. }
+            | HashError::NonUtf8Name { .. }),
+        )) => Err(unusable(err.to_string())),
+        Err(err) => Err(SkillDrift::Failed(err.to_string())),
+    }
 }
 
 /// Output drift: `skills/<name>/` against the accepted `output_hash`.
@@ -516,74 +620,87 @@ fn output_drift(
     skill: &Skill,
     locked: &LockedSkill,
 ) -> Option<SkillDrift> {
-    let reason = match collection.output_digest(name) {
-        Ok(digest) if digest == locked.output_hash => return None,
-        Ok(_) => format!("its files differ from the accepted output recorded in {LOCK_FILE}"),
-        Err(CollectionError::Hash(HashError::Io { source, .. }))
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            "the directory is missing".to_owned()
-        }
-        Err(CollectionError::Hash(
-            err @ (HashError::Symlink { .. }
-            | HashError::SpecialFile { .. }
-            | HashError::NotADirectory { .. }
-            | HashError::NonUtf8Name { .. }),
-        )) => err.to_string(),
-        Err(err) => return Some(SkillDrift::Failed(err.to_string())),
-    };
-    Some(if matches!(skill, Skill::Local(_)) {
-        SkillDrift::LocalEdits
-    } else {
-        SkillDrift::ManualEdits {
-            reason,
+    match output_digest(collection, name, skill) {
+        Ok(digest) if digest == locked.output_hash => None,
+        Ok(_) if matches!(skill, Skill::Local(_)) => Some(SkillDrift::LocalEdits),
+        Ok(_) => Some(SkillDrift::ManualEdits {
+            reason: format!("its files differ from the accepted output recorded in {LOCK_FILE}"),
             resettable: resettable(skill),
-        }
-    })
+        }),
+        Err(drift) => Some(drift),
+    }
 }
 
 /// Input drift: the declaration, D1/D2 rules, and written intent against
 /// the accepted `inputs_hash`, detailed with the rules recorded in
-/// `applied`.
+/// `applied`, and the declared Source URLs against the pinned ones.
 fn input_drift(
     collection: &Collection,
     name: &Name,
     skill: &Skill,
     locked: &LockedSkill,
 ) -> Option<SkillDrift> {
+    let mut changes = Vec::new();
+    // `update` records the current URL of a Source that moved; the URL is
+    // not part of `inputs_hash`.
+    let sources = &collection.manifest().sources;
+    if locked.provenance.iter().any(|entry| {
+        sources
+            .get(&entry.source)
+            .is_some_and(|source| source.url != entry.url)
+    }) {
+        changes.push(InputChange::SourceUrl);
+    }
     let inputs_hash = match collection.inputs_digest(name) {
         Ok(digest) => digest,
         Err(err) => return Some(SkillDrift::Failed(err.to_string())),
     };
-    if inputs_hash == locked.inputs_hash {
-        return None;
-    }
-    let mut changes = Vec::new();
-    if identity_change(skill, &locked.provenance).is_some() {
-        changes.push(InputChange::Upstream);
-    }
-    let current = match collection.applied_inputs(name) {
-        Ok(applied) => applied.unwrap_or_default(),
-        Err(err) => return Some(SkillDrift::Failed(err.to_string())),
-    };
-    if let Some(old) = &locked.applied {
-        if old.intent_hash != current.intent_hash {
-            changes.push(InputChange::Intent);
+    if inputs_hash != locked.inputs_hash {
+        let identity = identity_change(skill, &locked.provenance).is_some();
+        if identity {
+            changes.push(InputChange::Upstream);
         }
-        if old.frontmatter != current.frontmatter {
-            changes.push(InputChange::Frontmatter);
+        let current = match collection.applied_inputs(name) {
+            Ok(applied) => applied.unwrap_or_default(),
+            Err(err) => return Some(SkillDrift::Failed(err.to_string())),
+        };
+        let detailed = changes.len();
+        match &locked.applied {
+            Some(old) => {
+                let agent = matches!(skill, Skill::Composition(_)) || skill.intent().is_some();
+                if old.intent_hash != current.intent_hash {
+                    changes.push(InputChange::Intent);
+                }
+                if old.frontmatter != current.frontmatter {
+                    changes.push(InputChange::Frontmatter);
+                }
+                if old.files != current.files {
+                    // `materialize` does not run agents: files the new
+                    // rules keep would reach the Skill unrewritten.
+                    changes.push(if agent {
+                        InputChange::AgentFiles
+                    } else {
+                        InputChange::Files
+                    });
+                }
+                if old.inputs != current.inputs {
+                    changes.push(InputChange::CompositionFiles);
+                }
+            }
+            // `materialize` cannot replay rules it does not know; another
+            // upstream Skill is accepted afresh by `update` instead.
+            None if !identity => {
+                return Some(SkillDrift::RulesNotRecorded {
+                    resettable: resettable(skill),
+                });
+            }
+            None => {}
         }
-        if old.files != current.files {
-            changes.push(InputChange::Files);
-        }
-        if old.inputs != current.inputs {
-            changes.push(InputChange::CompositionFiles);
+        if changes.len() == detailed && !identity {
+            changes.push(InputChange::Declaration);
         }
     }
-    if changes.is_empty() {
-        changes.push(InputChange::Declaration);
-    }
-    Some(SkillDrift::InputsChanged(changes))
+    (!changes.is_empty()).then_some(SkillDrift::InputsChanged(changes))
 }
 
 /// Every pinned upstream Skill of a declared Skill, with its cached state.
@@ -717,6 +834,7 @@ mod tests {
             SkillDrift::NotAccepted,
             SkillDrift::NotRecorded,
             SkillDrift::LocalEdits,
+            SkillDrift::TurnedLocal,
             SkillDrift::InputsChanged(vec![InputChange::Intent]),
         ] {
             assert_eq!(drift.level(), Level::Change, "{drift:?}");
@@ -727,6 +845,11 @@ mod tests {
                 reason: "x".to_owned(),
                 resettable: true,
             },
+            SkillDrift::Unusable {
+                reason: "x".to_owned(),
+                resettable: false,
+            },
+            SkillDrift::RulesNotRecorded { resettable: true },
             SkillDrift::Failed("x".to_owned()),
         ] {
             assert_eq!(drift.level(), Level::Attention, "{drift:?}");
@@ -744,7 +867,9 @@ mod tests {
         );
         for change in [
             InputChange::Upstream,
+            InputChange::SourceUrl,
             InputChange::Intent,
+            InputChange::AgentFiles,
             InputChange::CompositionFiles,
         ] {
             let text =
@@ -761,6 +886,38 @@ mod tests {
         .describe(&review);
         assert!(manual.contains("--accept review"), "{manual}");
         assert!(!manual.contains("--reset"), "{manual}");
+
+        // No command records a directory it cannot hash: neither `--accept`
+        // nor a plain `materialize` is suggested.
+        for resettable in [true, false] {
+            let text = SkillDrift::Unusable {
+                reason: "why".to_owned(),
+                resettable,
+            }
+            .describe(&review);
+            assert!(
+                text.starts_with("skills/review/ cannot be used as it is (why)"),
+                "{text}"
+            );
+            assert!(!text.contains("--accept"), "{text}");
+            assert!(!text.contains("`skill-curator materialize`"), "{text}");
+            assert_eq!(text.contains("--reset review"), resettable, "{text}");
+        }
+        let text = SkillDrift::RulesNotRecorded { resettable: true }.describe(&review);
+        assert!(
+            text.ends_with("run `skill-curator materialize --reset review` to rebuild it"),
+            "{text}"
+        );
+        let text = SkillDrift::RulesNotRecorded { resettable: false }.describe(&review);
+        assert!(
+            text.ends_with("run `skill-curator update` to accept it again"),
+            "{text}"
+        );
+        let text = SkillDrift::TurnedLocal.describe(&review);
+        assert!(
+            text.ends_with("run `skill-curator materialize` to record it as a local Skill"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -937,6 +1094,8 @@ mod tests {
             ),
             "{text}"
         );
+        // Destinations that could not be compared are not summed up.
+        assert!(!text.contains("enabled"), "{text}");
     }
 
     #[test]

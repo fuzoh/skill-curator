@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::assert::Assert;
 use assert_cmd::cargo::cargo_bin_cmd;
+use skill_curator::collection::Collection;
+use skill_curator::collection::lock::{Lock, LockedSkill, Provenance, Revision};
+use skill_curator::safety::{Name, RelativePath};
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -187,16 +190,20 @@ fn unrecorded_and_missing_skill_directories_need_attention() -> TestResult {
         "  stray: skills/stray/ exists but is not recorded in lock.toml",
         &[],
     );
+    // No command records a missing directory as manual edits: `--accept`
+    // would refuse it.
     assert_line_with(
         &out,
-        "  gone: manual edits in skills/gone/ (the directory is missing)",
+        "  gone: skills/gone/ cannot be used as it is (the directory is missing)",
         &["--reset gone"],
     );
-    // Its inputs were never recorded with their rules either.
+    assert!(!out.contains("--accept gone"), "{out}");
+    // Its inputs were never recorded with their rules either, so
+    // `materialize` cannot replay them.
     assert_line_with(
         &out,
-        "  gone: inputs changed since it was accepted: the declaration",
-        &[],
+        "  gone: inputs changed since it was accepted, but lock.toml does not record which rules produced it",
+        &["`skill-curator materialize --reset gone`"],
     );
     // The Source was never fetched on this machine; nothing is contacted.
     assert_line_with(
@@ -204,10 +211,9 @@ fn unrecorded_and_missing_skill_directories_need_attention() -> TestResult {
         "  gone: `skills/gone` from Source `upstream` at Revision 111111111111: not fetched",
         &["`skill-curator check`"],
     );
-    // `notes` to record and `gone` to materialize; a Source not fetched yet
-    // is no change.
+    // `notes` to record; a Source not fetched yet is no change.
     assert!(
-        out.ends_with("2 changes to apply, 2 items needing attention\n"),
+        out.ends_with("1 change to apply, 3 items needing attention\n"),
         "{out}"
     );
     assert!(!fixture.dir.path().join("cache").exists());
@@ -236,10 +242,10 @@ fn destinations_that_cannot_be_compared_need_attention() -> TestResult {
         "      - destinations.unknown: ",
         &["not declared in manifest.toml"],
     );
-    assert!(
-        out.contains("no Destination is enabled on this machine"),
-        "{out}"
-    );
+    // The Destinations of the Manifest may well be enabled: nothing is
+    // summed up about Destinations that could not be resolved.
+    assert!(!out.contains("no Destination is enabled"), "{out}");
+    assert!(!out.contains("up to date in"), "{out}");
     fs::remove_file(&machine)?;
 
     // The install state belongs to another Collection.
@@ -254,11 +260,178 @@ fn destinations_that_cannot_be_compared_need_attention() -> TestResult {
         "  cannot compare the Destinations: the install state ",
         &["--switch-collection"],
     );
+    assert!(!out.contains("up to date in"), "{out}");
     assert!(
         out.ends_with("0 changes to apply, 1 item needing attention\n"),
         "{out}"
     );
     let (code, out) = fixture.status_in("other")?;
     assert_eq!(code, Some(0), "{out}");
+    Ok(())
+}
+
+#[test]
+fn a_skill_directory_that_cannot_be_hashed_needs_attention() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.run(&["materialize"]).success();
+    // A local Skill not recorded yet, and an accepted Copy Skill recorded
+    // by hand.
+    let manifest = format!(
+        "{MANIFEST}\n[skills.fresh]\nmode = \"local\"\n\n[sources.upstream]\nurl = \"file:///nonexistent/upstream.git\"\n\n\
+         [skills.copied]\nmode = \"copy\"\nsource = \"upstream\"\nupstream_path = \"skills/copied\"\n"
+    );
+    fixture.write_collection("collection", "manifest.toml", &manifest)?;
+    fixture.write_collection("collection", "skills/fresh/SKILL.md", NOTES)?;
+    fixture.write_collection("collection", "skills/copied/SKILL.md", NOTES)?;
+    let lock = fs::read_to_string(fixture.collection().join("lock.toml"))?;
+    fixture.write_collection(
+        "collection",
+        "lock.toml",
+        &format!(
+            "{lock}\n[skills.copied]\noutput_hash = \"{OTHER_DIGEST}\"\n\n\
+             [[skills.copied.provenance]]\nsource = \"upstream\"\nurl = \"file:///nonexistent/upstream.git\"\n\
+             upstream_path = \"skills/copied\"\nrevision = \"{REVISION}\"\n"
+        ),
+    )?;
+    // A symbolic link in a recorded local Skill, in a local Skill not
+    // recorded yet, and in an accepted Copy Skill.
+    for skill in ["notes", "fresh", "copied"] {
+        std::os::unix::fs::symlink(
+            "SKILL.md",
+            fixture.collection().join(format!("skills/{skill}/link.md")),
+        )?;
+    }
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(FAILURE), "{out}");
+    for skill in ["notes", "fresh"] {
+        assert_line_with(
+            &out,
+            &format!("  {skill}: skills/{skill}/ cannot be used as it is ("),
+            &["link.md", "symbolic link", "repair it by hand"],
+        );
+    }
+    assert_line_with(
+        &out,
+        "  copied: skills/copied/ cannot be used as it is (",
+        &["link.md", "symbolic link", "--reset copied"],
+    );
+    // No command named here would refuse the directory again.
+    assert!(!out.contains("--accept"), "{out}");
+    assert!(
+        !out.contains("`skill-curator materialize` to record"),
+        "{out}"
+    );
+    // The hand-written entry of `copied` records no inputs either.
+    assert_line_with(
+        &out,
+        "  copied: inputs changed since it was accepted, but lock.toml does not record which rules produced it",
+        &[],
+    );
+    assert!(
+        out.ends_with("0 changes to apply, 4 items needing attention\n"),
+        "{out}"
+    );
+    // `materialize` indeed refuses the local Skills.
+    let assert = fixture.run(&["materialize"]).failure();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone())?;
+    for skill in ["notes", "fresh"] {
+        assert_line_with(&stdout, &format!("{skill}: "), &["symbolic link"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_skill_turned_local_is_a_change_to_record() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.run(&["materialize"]).success();
+    fixture.run(&["install"]).success();
+    // `notes` was a Copy Skill before the user took it over: `lock.toml`
+    // still holds its upstream inputs and provenance.
+    let lock = fs::read_to_string(fixture.collection().join("lock.toml"))?;
+    fixture.write_collection(
+        "collection",
+        "lock.toml",
+        &format!(
+            "{lock}inputs_hash = \"{OTHER_DIGEST}\"\n\n\
+             [[skills.notes.provenance]]\nsource = \"upstream\"\nurl = \"file:///nonexistent/upstream.git\"\n\
+             upstream_path = \"skills/notes\"\nrevision = \"{REVISION}\"\n"
+        ),
+    )?;
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert_line_with(
+        &out,
+        "  notes: turned local, but lock.toml still records its upstream provenance",
+        &["`skill-curator materialize`"],
+    );
+    assert!(!out.contains("notes: clean"), "{out}");
+    // A local Skill lists no pinned upstream Skill.
+    assert!(
+        out.contains("\n  no upstream Skill is pinned in lock.toml\n"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("1 change to apply, 0 items needing attention\n"),
+        "{out}"
+    );
+
+    // The named command records it, and the Collection is clean again.
+    fixture.run(&["materialize"]).success();
+    let lock = fs::read_to_string(fixture.collection().join("lock.toml"))?;
+    assert!(!lock.contains("provenance"), "{lock}");
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("\n  notes: clean\n"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn changed_file_rules_of_an_agent_assisted_skill_need_update() -> TestResult {
+    let fixture = Fixture::new()?;
+    let manifest = |exclude: &str| {
+        format!(
+            "{MANIFEST}\n[sources.upstream]\nurl = \"file:///nonexistent/upstream.git\"\n\n\
+             [skills.tuned]\nmode = \"adapt\"\nsource = \"upstream\"\nupstream_path = \"skills/tuned\"\n\
+             intent = \"intents/tuned.md\"\nfiles = {{ exclude = [\"{exclude}\"] }}\n"
+        )
+    };
+    fixture.write_collection("collection", "manifest.toml", &manifest("evals"))?;
+    fixture.write_collection("collection", "skills/tuned/SKILL.md", NOTES)?;
+    fixture.write_collection("collection", "intents/tuned.md", "Shorter.\n")?;
+
+    // `tuned` accepted with its current rules after an agent rewrite.
+    let collection = Collection::load(&fixture.collection())?;
+    let tuned = Name::new("tuned")?;
+    let mut lock = collection.lock().clone();
+    lock.skills.insert(
+        tuned.clone(),
+        LockedSkill {
+            output_hash: collection.output_digest(&tuned)?,
+            inputs_hash: collection.inputs_digest(&tuned)?,
+            provenance: vec![Provenance {
+                input: None,
+                source: Name::new("upstream")?,
+                url: "file:///nonexistent/upstream.git".to_owned(),
+                upstream_path: RelativePath::new("skills/tuned")?,
+                revision: Revision::new(REVISION)?,
+                licenses: Vec::new(),
+            }],
+            applied: collection.applied_inputs(&tuned)?,
+        },
+    );
+    Lock::write(&lock, &fixture.collection())?;
+    let (_, out) = fixture.status()?;
+    assert!(out.contains("\n  tuned: clean\n"), "{out}");
+
+    // New D2 rules may keep files the agent rewrite has not seen, which
+    // `materialize` leaves to `update`.
+    fixture.write_collection("collection", "manifest.toml", &manifest("tests"))?;
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert_line_with(
+        &out,
+        "  tuned: inputs changed since it was accepted: the file rules (D2) of an agent-assisted Skill",
+        &["run `skill-curator update` to apply them"],
+    );
     Ok(())
 }
