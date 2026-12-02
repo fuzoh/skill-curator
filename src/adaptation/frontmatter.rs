@@ -561,6 +561,21 @@ fn frontmatter_line(line: usize) -> usize {
     line + 1
 }
 
+/// The top-level mapping of a standalone YAML document, such as a Skill's
+/// `agents/openai.yaml`: each key and its value, in written order. An empty
+/// document is an empty mapping.
+///
+/// # Errors
+///
+/// Returns a [`FrontmatterError`] when `yaml` is not valid YAML or is not a
+/// single block mapping with unique plain keys.
+pub fn parse_mapping(yaml: &str) -> Result<Vec<(String, Node)>, FrontmatterError> {
+    Ok(parse_top_level(yaml)?
+        .into_iter()
+        .map(|(key, _, value)| (key, value))
+        .collect())
+}
+
 /// Parses the top-level mapping of `yaml`: each key, the line it starts on
 /// (1-based, within `yaml`), and its value. An empty document is an empty
 /// mapping.

@@ -5,13 +5,16 @@
 //! `SKILL.md`. A `codex` Destination also translates
 //! `disable-model-invocation: true` (from the accepted Skill or the
 //! Destination's rules), which Codex does not read, into
-//! `agents/openai.yaml` with `policy.allow_implicit_invocation: false`, and
+//! `agents/openai.yaml` with `policy.allow_implicit_invocation: false` (a
+//! Skill that already ships that file with the same policy keeps it), and
 //! warns when a Skill Codex may invoke implicitly has a description longer
 //! than Codex lists by default.
 
 use std::fmt;
 
-use crate::adaptation::frontmatter::{Entry, FrontmatterError, Node, SkillDocument, apply_rules};
+use crate::adaptation::frontmatter::{
+    Entry, FrontmatterError, Node, SkillDocument, apply_rules, parse_mapping,
+};
 use crate::adaptation::{AdaptationError, SkillFile, SkillTree};
 use crate::collection::manifest::{FrontmatterRules, Harness};
 use crate::safety::RelativePath;
@@ -42,7 +45,8 @@ pub enum HarnessError {
     /// applied to it.
     Adaptation(AdaptationError),
     /// The Skill already ships the Codex metadata file that the translation
-    /// of `disable-model-invocation` would write.
+    /// of `disable-model-invocation` would write, without the manual-only
+    /// policy.
     MetadataFileExists,
 }
 
@@ -52,7 +56,7 @@ impl fmt::Display for HarnessError {
             Self::Adaptation(err) => err.fmt(f),
             Self::MetadataFileExists => write!(
                 f,
-                "the Skill sets `{DISABLE_MODEL_INVOCATION}: true` and already has `{CODEX_METADATA_FILE}`, which skill-curator does not merge; remove that file from the Skill or set `allow_implicit_invocation: false` in it yourself and drop `{DISABLE_MODEL_INVOCATION}`"
+                "the Skill sets `{DISABLE_MODEL_INVOCATION}: true` and already has `{CODEX_METADATA_FILE}` without `policy.allow_implicit_invocation: false`, which skill-curator does not merge; set that policy in the file, or remove the file from the Skill"
             ),
         }
     }
@@ -121,16 +125,19 @@ pub fn adapt(
             }
         })?;
         if manual_only {
-            if tree.get(&metadata).is_some() {
-                return Err(HarnessError::MetadataFileExists);
+            match tree.get(&metadata) {
+                Some(shipped) if is_manual_only_policy(&shipped.contents) => {}
+                Some(_) => return Err(HarnessError::MetadataFileExists),
+                None => {
+                    tree.insert(
+                        metadata,
+                        SkillFile {
+                            contents: CODEX_MANUAL_ONLY_POLICY.as_bytes().to_vec(),
+                            executable: false,
+                        },
+                    );
+                }
             }
-            tree.insert(
-                metadata,
-                SkillFile {
-                    contents: CODEX_MANUAL_ONLY_POLICY.as_bytes().to_vec(),
-                    executable: false,
-                },
-            );
         } else if let Some(length) = description_length(installed)
             && length > CODEX_DESCRIPTION_LIMIT
         {
@@ -151,6 +158,28 @@ fn is_true(entry: Option<&Entry>) -> bool {
         entry.map(Entry::value),
         Some(Node::Scalar { value, plain: true, tag: None })
             if matches!(value.as_str(), "true" | "True" | "TRUE")
+    )
+}
+
+/// Whether a shipped Codex metadata file already makes its Skill
+/// manual-only: a UTF-8 YAML mapping whose `policy` mapping sets
+/// `allow_implicit_invocation` to the boolean `false`.
+fn is_manual_only_policy(contents: &[u8]) -> bool {
+    let Ok(Ok(mapping)) = std::str::from_utf8(contents).map(parse_mapping) else {
+        return false;
+    };
+    let Some((_, Node::Mapping(policy, _))) = mapping.iter().find(|(key, _)| key == "policy")
+    else {
+        return false;
+    };
+    let mut values = policy.iter().filter_map(|(key, value)| match key {
+        Node::Scalar { value: key, .. } if key == "allow_implicit_invocation" => Some(value),
+        _ => None,
+    });
+    matches!(
+        (values.next(), values.next()),
+        (Some(Node::Scalar { value, plain: true, tag: None }), None)
+            if matches!(value.as_str(), "false" | "False" | "FALSE")
     )
 }
 
@@ -320,6 +349,35 @@ mod tests {
             adapt(Harness::Codex, &FrontmatterRules::default(), &skill),
             Err(HarnessError::MetadataFileExists)
         ));
+        // A shipped file is refused unless its policy is exactly the boolean
+        // `false`.
+        for contents in [
+            "policy:\n  allow_implicit_invocation: true\n",
+            "policy:\n  allow_implicit_invocation: \"false\"\n",
+            "policy:\n  allow_implicit_invocation: !!str false\n",
+            "policy:\n  allow_implicit_invocation: no\n",
+            "policy: {}\n",
+            "allow_implicit_invocation: false\n",
+            "interface:\n  policy:\n    allow_implicit_invocation: false\n",
+            "policy:\n  allow_implicit_invocation: false\n  allow_implicit_invocation: true\n",
+            "policy: [\n",
+        ] {
+            let mut skill = tree(MANUAL);
+            skill.insert(
+                metadata(),
+                SkillFile {
+                    contents: contents.as_bytes().to_vec(),
+                    executable: false,
+                },
+            );
+            assert!(
+                matches!(
+                    adapt(Harness::Codex, &FrontmatterRules::default(), &skill),
+                    Err(HarnessError::MetadataFileExists)
+                ),
+                "{contents:?}"
+            );
+        }
         // Without `disable-model-invocation`, a shipped file is kept.
         let mut skill = tree("---\nname: a\ndescription: A.\n---\n");
         skill.insert(
@@ -331,6 +389,34 @@ mod tests {
         );
         let adapted = adapt(Harness::Codex, &FrontmatterRules::default(), &skill).unwrap();
         assert_eq!(adapted.tree, skill);
+    }
+
+    #[test]
+    fn codex_keeps_a_shipped_metadata_file_that_is_already_manual_only() {
+        let shipped =
+            "interface:\n  display_name: \"Commit\"\npolicy:\n  allow_implicit_invocation: false\n";
+        let mut skill = tree(MANUAL);
+        skill.insert(
+            metadata(),
+            SkillFile {
+                contents: shipped.as_bytes().to_vec(),
+                executable: false,
+            },
+        );
+        let adapted = adapt(
+            Harness::Codex,
+            &rules("keep_only = ['name', 'description']"),
+            &skill,
+        )
+        .unwrap();
+        assert_eq!(
+            adapted.tree.get(&metadata()).unwrap().contents,
+            shipped.as_bytes()
+        );
+        assert_eq!(
+            adapted.tree.skill_md().unwrap(),
+            "---\nname: commit\ndescription: Commit.\n---\nBody\n"
+        );
     }
 
     #[test]
