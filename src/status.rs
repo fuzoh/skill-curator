@@ -6,7 +6,9 @@
 //!   is hashed and compared with the accepted `output_hash` in `lock.toml`
 //!   (output drift: manual edits), and the declaration, D1/D2 rules, and
 //!   written intent are hashed and compared with `inputs_hash` (input
-//!   drift: rules or intent changed since the Skill was accepted).
+//!   drift: rules or intent changed since the Skill was accepted). An
+//!   entry of `lock.toml` whose Skill is no longer declared is reported
+//!   for `materialize` to prune.
 //! - **Cached Source state**: for every pinned upstream Skill (each
 //!   Composition input apart), the pinned Revision and what the last fetch
 //!   of `check` or `update` brought, read from the Source cache only
@@ -154,6 +156,9 @@ pub enum SkillDrift {
         /// Whether `materialize --reset` can rebuild it.
         resettable: bool,
     },
+    /// `lock.toml` holds an entry for a Skill the Manifest no longer
+    /// declares.
+    Undeclared,
     /// The Skill could not be compared.
     Failed(String),
 }
@@ -167,6 +172,7 @@ impl SkillDrift {
             | Self::NotRecorded
             | Self::LocalEdits
             | Self::TurnedLocal
+            | Self::Undeclared
             | Self::InputsChanged(_) => Level::Change,
             Self::Unrecorded
             | Self::ManualEdits { .. }
@@ -238,6 +244,9 @@ impl SkillDrift {
             ),
             Self::RulesNotRecorded { resettable: false } => format!(
                 "inputs changed since it was accepted, but {LOCK_FILE} does not record which rules produced it; run `skill-curator update` to accept it again"
+            ),
+            Self::Undeclared => format!(
+                "recorded in {LOCK_FILE} but no longer declared in manifest.toml; run `skill-curator materialize` to remove its entry"
             ),
             Self::Failed(reason) => format!("cannot compare it: {reason}"),
         }
@@ -405,8 +414,9 @@ impl DestinationDrift {
 pub struct Report {
     /// The Collection root.
     pub root: PathBuf,
-    /// Every Skill of the Manifest, in Manifest order, with its drift;
-    /// clean when empty.
+    /// Every Skill of the Manifest, in Manifest order, with its drift
+    /// (clean when empty), followed by every entry of `lock.toml` whose
+    /// Skill is no longer declared.
     pub skills: Vec<(Name, Vec<SkillDrift>)>,
     /// Every pinned upstream Skill and Composition input.
     pub pinned: Vec<Pinned>,
@@ -455,7 +465,11 @@ impl Report {
     #[must_use]
     pub fn render(&self) -> String {
         let mut lines = vec![format!("Collection {}", self.root.display())];
-        if self.skills.is_empty() {
+        let declared = self
+            .skills
+            .iter()
+            .any(|(_, drifts)| drifts.first() != Some(&SkillDrift::Undeclared));
+        if !declared {
             lines.push("  no Skill is declared in manifest.toml".to_owned());
         }
         for (name, drifts) in &self.skills {
@@ -535,11 +549,17 @@ fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
 /// is contacted; whatever cannot be read is reported in the overview.
 #[must_use]
 pub fn status(collection: &Collection, context: &Context<'_>) -> Report {
-    let skills = collection
-        .manifest()
+    let declared = &collection.manifest().skills;
+    let undeclared = collection
+        .lock()
         .skills
+        .keys()
+        .filter(|name| !declared.contains_key(*name))
+        .map(|name| (name.clone(), vec![SkillDrift::Undeclared]));
+    let skills = declared
         .iter()
         .map(|(name, skill)| (name.clone(), skill_drift(collection, name, skill)))
+        .chain(undeclared)
         .collect();
     let (enabled_destinations, destinations) = destination_drift(collection, context);
     Report {

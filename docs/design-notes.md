@@ -352,6 +352,12 @@ reference. Choices made there:
   Skill at a time. Local Skills are recorded (`output_hash` only) whenever
   their files change. The command exits with status 1 when any Skill still
   needs attention, after printing one line per Skill.
+- After the declared Skills, every `lock.toml` entry whose Skill is no
+  longer declared (removed or renamed in the Manifest) is pruned, one
+  entry at a time, and `ATTRIBUTION.md` is regenerated when the entry
+  recorded upstream provenance. A rename is a removal plus an addition;
+  `skills/<name>/` of the old name is left in place
+  ([#55](https://github.com/fuzoh/skill-curator/issues/55)).
 
 ### Agent rewrite handoff
 
@@ -652,7 +658,9 @@ Implemented in
   locations not installed, outdated, pending prune, edited by hand, or not
   managed by `skill-curator`.
 - Each finding names the command that resolves it. A finding is either a
-  change to apply (`update`, `materialize`, or `install` applies it) or an
+  change to apply (`update`, `materialize`, or `install` applies it; a
+  `lock.toml` entry of a Skill no longer declared is a change for
+  `materialize` to prune) or an
   item needing attention (manual edits, missing or unhashable directories,
   inputs `lock.toml` does not record the rules of, an upstream Skill gone
   from a fetched Revision, a failure). Input drift names `update` when it
