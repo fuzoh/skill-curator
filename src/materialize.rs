@@ -20,6 +20,9 @@
 //!   the accepted Skill still equals its deterministic adaptation.
 //! - **A changed Source or upstream path** needs `update`; neither a replay
 //!   nor a reset rebuilds the Skill from another upstream Skill.
+//! - **An entry of a Skill no longer declared** (removed or renamed in the
+//!   Manifest) is pruned from `lock.toml`, and `ATTRIBUTION.md` is
+//!   regenerated when the entry recorded upstream provenance.
 //!
 //! The pinned Revision is read from the Source cache only; a Revision the
 //! cache lacks is an error, never a fetch. Each Skill is written to a
@@ -244,6 +247,9 @@ impl Changes {
 pub enum Outcome {
     /// Nothing changed since the accepted state.
     Unchanged,
+    /// The Skill is no longer declared in the Manifest; its entry was
+    /// removed from `lock.toml`.
+    Pruned,
     /// A local Skill's files were recorded in `lock.toml`.
     RecordedLocal,
     /// Rule changes were replayed at the pinned Revision. Empty changes
@@ -327,6 +333,9 @@ impl Outcome {
         let dir = format!("{SKILLS_DIR}/{name}/");
         match self {
             Self::Unchanged => format!("{name}: unchanged"),
+            Self::Pruned => format!(
+                "{name}: no longer declared in manifest.toml; removed its entry from {LOCK_FILE}"
+            ),
             Self::RecordedLocal => format!("{name}: recorded the local Skill in {LOCK_FILE}"),
             Self::Replayed { changes } if changes.is_empty() => format!(
                 "{name}: the inputs changed without changing the Skill; updated {LOCK_FILE}"
@@ -435,8 +444,9 @@ fn list(paths: &[RelativePath]) -> String {
         .join(", ")
 }
 
-/// The outcome of every Skill, in Manifest order. A Skill whose manual
-/// edits were accepted appears twice: the acceptance, then the replay.
+/// The outcome of every Skill, in Manifest order, followed by the entries
+/// pruned from `lock.toml`. A Skill whose manual edits were accepted
+/// appears twice: the acceptance, then the replay.
 #[derive(Debug, Default)]
 pub struct Report {
     /// Outcomes, by Skill.
@@ -494,6 +504,17 @@ pub fn materialize(
             run.replay(name, skill)
         };
         report.skills.push((name.clone(), outcome(result)));
+    }
+    let undeclared: Vec<Name> = run
+        .lock
+        .skills
+        .keys()
+        .filter(|name| !collection.manifest().skills.contains_key(*name))
+        .cloned()
+        .collect();
+    for name in undeclared {
+        let pruned = outcome(run.prune(&name));
+        report.skills.push((name, pruned));
     }
     Ok(report)
 }
@@ -595,6 +616,22 @@ impl Run<'_> {
             attribution::write(self.collection.root(), &self.lock)?;
         }
         Ok(Outcome::RecordedLocal)
+    }
+
+    /// Removes the entry of `name`, a Skill no longer declared, from
+    /// `lock.toml`.
+    fn prune(&mut self, name: &Name) -> Result<Outcome, MaterializeError> {
+        let Some(removed) = self.lock.skills.remove(name) else {
+            return Ok(Outcome::Unchanged);
+        };
+        if let Err(err) = self.write_lock() {
+            self.lock.skills.insert(name.clone(), removed);
+            return Err(err);
+        }
+        if !removed.provenance.is_empty() {
+            attribution::write(self.collection.root(), &self.lock)?;
+        }
+        Ok(Outcome::Pruned)
     }
 
     fn accept(&mut self, name: &Name, skill: &Skill) -> Result<Outcome, MaterializeError> {
@@ -1076,6 +1113,7 @@ mod tests {
         for outcome in [
             Outcome::Unchanged,
             Outcome::RecordedLocal,
+            Outcome::Pruned,
             Outcome::NothingToAccept,
             Outcome::Replayed {
                 changes: Changes::default(),

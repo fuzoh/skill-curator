@@ -1241,7 +1241,14 @@ fn a_symbolic_link_in_place_of_skills_is_never_written_through() -> TestResult {
         "a staging directory was created through the link"
     );
     assert!(fs::symlink_metadata(&skills)?.file_type().is_symlink());
-    assert_eq!(fixture.lock_text()?, lock);
+    // `lock.toml` lives outside `skills/`: only the entry of `notes`, no
+    // longer declared, is pruned.
+    let start = lock.find("[skills.notes]\n").ok_or("no notes entry")?;
+    let end = start + lock[start..].find("\n\n[").ok_or("no next entry")? + 2;
+    assert_eq!(
+        fixture.lock_text()?,
+        format!("{}{}", &lock[..start], &lock[end..])
+    );
     Ok(())
 }
 

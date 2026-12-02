@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::assert::Assert;
 use assert_cmd::cargo::cargo_bin_cmd;
+use predicates::prelude::*;
 use skill_curator::collection::Collection;
 use skill_curator::collection::lock::{Lock, LockedSkill, Provenance, Revision};
 use skill_curator::safety::{Name, RelativePath};
@@ -382,6 +383,93 @@ fn a_skill_turned_local_is_a_change_to_record() -> TestResult {
     let (code, out) = fixture.status()?;
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("\n  notes: clean\n"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn a_lock_entry_of_a_skill_no_longer_declared_is_a_change_to_prune() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.run(&["materialize"]).success();
+    fixture.run(&["install"]).success();
+    // `old` was a Copy Skill, since removed from the Manifest; renaming a
+    // Skill leaves the same entry behind.
+    let lock = fs::read_to_string(fixture.collection().join("lock.toml"))?;
+    fixture.write_collection(
+        "collection",
+        "lock.toml",
+        &format!(
+            "{lock}\n[skills.old]\noutput_hash = \"{OTHER_DIGEST}\"\ninputs_hash = \"{OTHER_DIGEST}\"\n\n\
+             [[skills.old.provenance]]\nsource = \"upstream\"\nurl = \"file:///nonexistent/upstream.git\"\n\
+             upstream_path = \"skills/old\"\nrevision = \"{REVISION}\"\n"
+        ),
+    )?;
+    fixture.write_collection("collection", "ATTRIBUTION.md", "skills/old\n")?;
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("\n  notes: clean\n"), "{out}");
+    assert_line_with(
+        &out,
+        "  old: recorded in lock.toml but no longer declared in manifest.toml",
+        &["`skill-curator materialize`"],
+    );
+    // An undeclared Skill lists no pinned upstream Skill.
+    assert!(
+        out.contains("\n  no upstream Skill is pinned in lock.toml\n"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("1 change to apply, 0 items needing attention\n"),
+        "{out}"
+    );
+
+    // The named command prunes the entry and regenerates ATTRIBUTION.md.
+    fixture
+        .run(&["materialize"])
+        .success()
+        .stdout(predicate::str::contains(
+            "old: no longer declared in manifest.toml; removed its entry from lock.toml",
+        ));
+    let pruned = fs::read_to_string(fixture.collection().join("lock.toml"))?;
+    assert!(!pruned.contains("old"), "{pruned}");
+    assert!(pruned.contains("[skills.notes]"), "{pruned}");
+    let attribution = fs::read_to_string(fixture.collection().join("ATTRIBUTION.md"))?;
+    assert!(!attribution.contains("skills/old"), "{attribution}");
+    let (code, out) = fixture.status()?;
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.ends_with("Clean: the Collection matches lock.toml, no fetched update is pending, and the Destinations are up to date\n"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn a_renamed_local_skill_leaves_no_entry_behind() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.run(&["materialize"]).success();
+    fs::rename(
+        fixture.collection().join("skills/notes"),
+        fixture.collection().join("skills/memo"),
+    )?;
+    fixture.write_collection(
+        "collection",
+        "manifest.toml",
+        &MANIFEST.replace("[skills.notes]", "[skills.memo]"),
+    )?;
+    fixture
+        .run(&["materialize"])
+        .success()
+        .stdout(predicate::str::contains("memo: recorded the local Skill"))
+        .stdout(predicate::str::contains(
+            "notes: no longer declared in manifest.toml",
+        ));
+    let lock = fs::read_to_string(fixture.collection().join("lock.toml"))?;
+    assert!(lock.contains("[skills.memo]"), "{lock}");
+    assert!(!lock.contains("notes"), "{lock}");
+    // Nothing recorded provenance, so no ATTRIBUTION.md is written.
+    assert!(!fixture.collection().join("ATTRIBUTION.md").exists());
+    // A second run has nothing left to prune.
+    fixture
+        .run(&["materialize"])
+        .success()
+        .stdout(predicate::str::contains("notes").not());
     Ok(())
 }
 

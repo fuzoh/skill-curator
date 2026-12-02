@@ -735,10 +735,10 @@ fn status_reports_collection_and_destination_drift_and_install_keeps_unmanaged_f
         &out,
         "  review-and-commit: inputs changed since it was accepted: the written intent; run `skill-curator update` to apply them",
     );
-    // No longer declared, so no longer part of the Collection drift.
-    assert!(
-        !out.lines().any(|line| line.starts_with("  project-notes:")),
-        "{out}"
+    // No longer declared: `materialize` prunes its entry from lock.toml.
+    assert_line(
+        &out,
+        "  project-notes: recorded in lock.toml but no longer declared in manifest.toml; run `skill-curator materialize` to remove its entry",
     );
     let claude_skill = |name: &str| fixture.claude_skills().join(name).display().to_string();
     let pi_skill = |name: &str| fixture.pi_skills().join(name).display().to_string();
@@ -788,7 +788,7 @@ fn status_reports_collection_and_destination_drift_and_install_keeps_unmanaged_f
     );
     assert!(!out.contains("other-tool"), "{out}");
     assert!(
-        out.ends_with("6 changes to apply, 3 items needing attention\n"),
+        out.ends_with("7 changes to apply, 3 items needing attention\n"),
         "{out}"
     );
 
@@ -819,10 +819,15 @@ fn status_reports_collection_and_destination_drift_and_install_keeps_unmanaged_f
 
     // What is left needs the user: the Collection's manual edit, the
     // Destination's manual edit, and the unmanaged Skill in the way.
+    // `install` leaves lock.toml alone, so `project-notes` is still there.
     let (code, out) = fixture.status()?;
     assert_eq!(code, Some(FAILURE), "{out}");
     assert!(
-        out.ends_with("2 changes to apply, 3 items needing attention\n"),
+        out.contains("\n  project-notes: recorded in lock.toml"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("3 changes to apply, 3 items needing attention\n"),
         "{out}"
     );
     Ok(())
