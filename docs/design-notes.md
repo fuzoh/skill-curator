@@ -499,8 +499,10 @@ Implemented in
   a Skill whose installed `SKILL.md` has `disable-model-invocation: true`
   gets `agents/openai.yaml` with `policy.allow_implicit_invocation: false`;
   a Destination rule that sets the key decides, and one that strips it
-  keeps the accepted Skill's value. A Skill that ships its own
-  `agents/openai.yaml` and is manual-only is refused rather than merged.
+  keeps the accepted Skill's value. A manual-only Skill that ships its own
+  `agents/openai.yaml` keeps it when it already sets
+  `policy.allow_implicit_invocation: false`; otherwise it is refused rather
+  than merged.
   An implicit Skill whose installed description exceeds 8,000 characters
   gets a warning.
 - An instruction file is `<!-- Managed by skill-curator -->`, then each
